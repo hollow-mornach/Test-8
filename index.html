@@ -1,0 +1,2965 @@
+<html lang="en"><head>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/html-to-image/1.11.13/html-to-image.min.js" integrity="sha512-iZ2ORl595Wx6miw+GuadDet4WQbdSWS3JLMoNfY8cRGoEFy6oT3G9IbcrBeL6AfkgpA51ETt/faX6yLV+/gFJg==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+    <script>
+      (function() {
+        const originalConsole = window.console;
+        window.console = {
+          log: (...args) => {
+            originalConsole.log(...args);
+            window.parent.postMessage({ type: 'console', message: args.join(' ') }, '*');
+          },
+          error: (...args) => {
+            originalConsole.error(...args);
+            window.parent.postMessage({ type: 'console', message: 'Error: ' + args.join(' ') }, '*');
+          },
+          warn: (...args) => {
+            originalConsole.warn(...args);
+            window.parent.postMessage({ type: 'console', message: 'Warning: ' + args.join(' ') }, '*');
+          }
+        };
+
+        let requestId = 0;
+        let callbacksMap = new Map();
+        let streamControllers = new Map();
+        
+        window.claude = {
+          complete: (prompt) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'claudeComplete', id, prompt }, '*');
+            });
+          }
+        };
+
+        window.storage = {
+          get: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageGet', id, key, shared }, '*');
+            });
+          },
+          set: (key, value, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageSet', id, key, value, shared }, '*');
+            });
+          },
+          delete: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageDelete', id, key, shared }, '*');
+            });
+          },
+          list: (prefix, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageList', id, prefix, shared }, '*');
+            });
+          }
+        };
+
+        let pendingBlobs = new Map();
+        URL.createObjectURL = (blob) => {
+          // Store the blob and create an ID and URL for it
+          const blobId = `blob-${Date.now()}-${Math.random()}`;
+          pendingBlobs.set(blobId, blob);
+          return `blob-request://${blobId}`;
+        };
+
+        URL.revokeObjectURL = (url) => {
+          // Remove the blob from our store
+          const blobId = url.replace("blob-request://", "");
+          pendingBlobs.delete(blobId);
+        };
+
+        const getBlobFromURL = (url) => {
+          const blobId = url.replace("blob-request://", "");
+          return pendingBlobs.get(blobId);
+        };
+
+        // Override global fetch with streaming support
+        window.fetch = (url, init = {}) => {
+          return new Promise((resolve, reject) => {
+            const id = requestId++;
+            const channelId = `fetch-${id}-${Date.now()}`;
+            
+            callbacksMap.set(id, { 
+              resolve: (response) => {
+                // Create a ReadableStream for the response body
+                const stream = new ReadableStream({
+                  start(controller) {
+                    streamControllers.set(channelId, controller);
+                  },
+                  cancel() {
+                    streamControllers.delete(channelId);
+                  }
+                });
+                
+                // Create and return the Response with the stream
+                resolve(new Response(stream, {
+                  status: response.status,
+                  statusText: response.statusText,
+                  headers: response.headers
+                }));
+              },
+              reject,
+              channelId
+            });
+            
+            window.parent.postMessage({
+              type: 'proxyFetch',
+              id,
+              url,
+              init,
+              channelId
+            }, '*');
+          });
+        };
+
+        window.addEventListener('message', async (event) => {
+          if (event.data.type === 'takeScreenshot') {
+            const rootElement = document.getElementById('artifacts-component-root-html');
+            if (!rootElement) {
+              window.parent.postMessage({
+                type: 'screenshotError',
+                error: new Error('Root element not found'),
+              }, '*');
+            }
+            const screenshot = await htmlToImage.toPng(rootElement, {
+              imagePlaceholder:
+                "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAXNSR0IArs4c6QAAAA1JREFUGFdjePDgwX8ACOQDoNsk0PMAAAAASUVORK5CYII=",
+            });
+            window.parent.postMessage({
+              type: 'screenshotData',
+              data: screenshot,
+            }, '*');
+          } else if (event.data.type === 'claudeComplete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.completion);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'proxyFetchResponse') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+              callbacksMap.delete(event.data.id);
+            } else {
+              // Initial response with headers, status, etc.
+              callback.resolve({
+                status: event.data.status,
+                statusText: event.data.statusText,
+                headers: event.data.headers
+              });
+              // Don't delete the callback yet if streaming
+              if (!event.data.body) {
+                callbacksMap.delete(event.data.id);
+              }
+            }
+          } else if (event.data.type === 'proxyFetchStream') {
+            // Handle streaming data chunks
+            const controller = streamControllers.get(event.data.channelId);
+            if (controller) {
+              if (event.data.error) {
+                controller.error(new Error(event.data.error));
+                streamControllers.delete(event.data.channelId);
+              } else if (event.data.done) {
+                controller.close();
+                streamControllers.delete(event.data.channelId);
+                // Clean up the callback
+                const callback = Array.from(callbacksMap.entries()).find(
+                  ([_, value]) => value.channelId === event.data.channelId
+                );
+                if (callback) {
+                  callbacksMap.delete(callback[0]);
+                }
+              } else if (event.data.chunk) {
+                controller.enqueue(new Uint8Array(event.data.chunk));
+              }
+            }
+          } else if (event.data.type === 'storageGet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageSet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageDelete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageList') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          }
+        });
+
+        window.addEventListener('click', (event) => {
+          const isEl = event.target instanceof HTMLElement;
+          if (!isEl) return;
+    
+          // find ancestor links
+          const linkEl = event.target.closest("a");
+          if (!linkEl || !linkEl.href) return;
+    
+          event.preventDefault();
+          event.stopImmediatePropagation();
+    
+          if (linkEl.href.startsWith("blob-request:")) {
+            const blob = getBlobFromURL(linkEl.href);
+            if (!blob) return;
+            void blob.arrayBuffer().then((data) => {
+              window.parent.postMessage({
+                type: "downloadFile",
+                filename: linkEl.download,
+                data,
+                mimeType: blob.type || "application/octet-stream",
+              });
+            });
+          } else if (linkEl.href.startsWith("data:")) {
+            const [header, base64Data] = linkEl.href.split(",");
+            const mimeMatch = header.match(/data:([^;]+)/);
+            const mimeType = mimeMatch ? mimeMatch[1] : "application/octet-stream";
+            const binaryString = atob(base64Data);
+            const data = Uint8Array.from(binaryString, (c) =>
+              c.charCodeAt(0),
+            ).buffer;
+            window.parent.postMessage({
+              type: "downloadFile",
+              filename: linkEl.download,
+              data,
+              mimeType,
+            });
+          } else {
+            let linkUrl;
+            try {
+              linkUrl = new URL(linkEl.href);
+            } catch (error) {
+              return;
+            }
+    
+            if (linkUrl.hostname === window.location.hostname) return;
+      
+            window.parent.postMessage({
+              type: 'openExternal',
+              href: linkEl.href,
+            }, '*');
+          }
+      });
+
+        const originalOpen = window.open;
+        window.open = function (url) {
+          window.parent.postMessage({
+            type: "openExternal",
+            href: url,
+          }, "*");
+        };
+
+        window.addEventListener('error', (event) => {
+          window.parent.postMessage({ type: 'console', message: 'Uncaught Error: ' + event.message }, '*');
+        });
+      })();
+    </script>
+  
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0">
+<title>ExamEdge — Academic Excellence</title>
+<link href="https://fonts.googleapis.com/css2?family=Syne:wght@400;600;700;800&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet">
+<style>
+:root{
+  --bg:#08090d;--sur:#0f1117;--sur2:#161821;--bor:#1e2130;
+  --acc:#f0c040;--dan:#ef4444;--ok:#22c55e;--pur:#a78bfa;--blu:#3b82f6;
+  --tx:#e8eaf0;--mu:#6b7280;
+  --math:#f59e0b;--eng:#3b82f6;--bio:#22c55e;--phy:#a78bfa;--chem:#f43f5e;
+  --grad:linear-gradient(135deg,#f0c040,#f59e0b);
+  --grad2:linear-gradient(135deg,#a78bfa,#3b82f6);
+  --grad3:linear-gradient(135deg,#22c55e,#06b6d4);
+}
+*{box-sizing:border-box;margin:0;padding:0;}
+html{height:100%;-webkit-text-size-adjust:100%;text-size-adjust:100%;}
+body{
+  font-family:'Syne',sans-serif;background:var(--bg);color:var(--tx);
+  min-height:100%;min-height:100dvh;
+  overflow-x:hidden;
+  -webkit-font-smoothing:antialiased;
+  font-size:16px;
+}
+body::before{content:'';position:fixed;inset:0;
+  background-image:linear-gradient(rgba(240,192,64,.025)1px,transparent 1px),linear-gradient(90deg,rgba(240,192,64,.025)1px,transparent 1px);
+  background-size:44px 44px;pointer-events:none;z-index:0;}
+#app{position:relative;z-index:1;}
+.screen{
+  display:none;
+  min-height:100vh;min-height:100dvh;
+  flex-direction:column;
+  overflow-y:auto;overflow-x:hidden;
+  -webkit-overflow-scrolling:touch;
+}
+.screen.active{display:flex;}
+::-webkit-scrollbar{width:3px;}
+::-webkit-scrollbar-track{background:var(--bg);}
+::-webkit-scrollbar-thumb{background:var(--bor);border-radius:999px;}
+input,select{
+  background:var(--sur2);border:1px solid var(--bor);color:var(--tx);
+  font-family:'Syne',sans-serif;font-size:1rem;
+  padding:.75rem 1rem;border-radius:8px;width:100%;outline:none;
+  transition:border-color .2s;
+  -webkit-appearance:none;appearance:none;
+}
+input:focus,select:focus{border-color:var(--acc);}
+input::placeholder{color:var(--mu);}
+select option{background:var(--sur2);}
+/* Prevent zoom on input focus on iOS/Android */
+input[type="text"],input[type="password"],input[type="number"],select{font-size:1rem;}
+@keyframes fadeUp{from{opacity:0;transform:translateY(18px)}to{opacity:1;transform:translateY(0)}}
+@keyframes fadeIn{from{opacity:0}to{opacity:1}}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.3}}
+@keyframes bounce{0%,80%,100%{transform:translateY(0)}40%{transform:translateY(-8px)}}
+@keyframes glow{0%,100%{box-shadow:0 0 20px rgba(240,192,64,.2)}50%{box-shadow:0 0 40px rgba(240,192,64,.5)}}
+@keyframes slideIn{from{transform:translateX(100%)}to{transform:translateX(0)}}
+@keyframes shake{0%,100%{transform:translateX(0)}25%{transform:translateX(-8px)}75%{transform:translateX(8px)}}
+@keyframes spin{to{transform:rotate(360deg)}}
+@keyframes badgePop{0%{transform:scale(0) rotate(-10deg);opacity:0}60%{transform:scale(1.2) rotate(3deg);opacity:1}100%{transform:scale(1) rotate(0);opacity:1}}
+@keyframes shimmer{0%{background-position:-200% 0}100%{background-position:200% 0}}
+@keyframes float{0%,100%{transform:translateY(0)}50%{transform:translateY(-8px)}}
+
+.logo-badge{display:inline-block;background:var(--grad);color:#000;font-size:.62rem;font-weight:800;letter-spacing:.15em;padding:.35rem .9rem;border-radius:3px;}
+.subj-tag{font-size:.7rem;font-weight:700;letter-spacing:.07em;padding:.2rem .6rem;border-radius:3px;}
+.s-math{background:rgba(245,158,11,.15);color:var(--math);}
+.s-eng{background:rgba(59,130,246,.15);color:var(--eng);}
+.s-bio{background:rgba(34,197,94,.15);color:var(--bio);}
+.s-phy{background:rgba(167,139,250,.15);color:var(--phy);}
+.s-chem{background:rgba(244,63,94,.15);color:var(--chem);}
+.btn-main{display:inline-flex;align-items:center;justify-content:center;gap:.5rem;background:var(--grad);color:#000;border:none;cursor:pointer;font-family:'Syne',sans-serif;font-size:.93rem;font-weight:800;padding:.88rem 2rem;border-radius:8px;transition:transform .15s,box-shadow .15s;}
+.btn-main:hover{transform:translateY(-2px);box-shadow:0 8px 30px rgba(240,192,64,.35);}
+.btn-sec{display:inline-flex;align-items:center;justify-content:center;gap:.5rem;background:var(--sur2);color:var(--tx);border:1px solid var(--bor);cursor:pointer;font-family:'Syne',sans-serif;font-size:.88rem;font-weight:700;padding:.8rem 1.5rem;border-radius:8px;transition:border-color .15s;}
+.btn-sec:hover{border-color:var(--acc);}
+.btn-danger{background:var(--dan);color:#fff;border:none;font-family:'Syne',sans-serif;font-size:.88rem;font-weight:800;padding:.8rem 1.5rem;border-radius:8px;cursor:pointer;transition:transform .15s;}
+.btn-danger:hover{transform:translateY(-1px);}
+.btn-sm{font-family:'Syne',sans-serif;font-size:.78rem;font-weight:700;padding:.45rem .9rem;border-radius:6px;cursor:pointer;border:none;transition:all .15s;}
+.btn-sm.primary{background:var(--acc);color:#000;}
+.btn-sm.ghost{background:none;border:1px solid var(--bor);color:var(--tx);}
+.btn-sm.ghost:hover{border-color:var(--acc);}
+.btn-sm.danger{background:var(--dan);color:#fff;}
+.loading-dots{display:flex;gap:.4rem;justify-content:center;padding:1.5rem;}
+.loading-dots span{width:8px;height:8px;border-radius:50%;background:var(--acc);animation:bounce .8s infinite;}
+.loading-dots span:nth-child(2){animation-delay:.15s;}
+.loading-dots span:nth-child(3){animation-delay:.3s;}
+.msg-box{padding:.7rem 1rem;border-radius:8px;font-size:.85rem;font-weight:600;margin-top:.5rem;display:none;}
+.msg-box.error{background:rgba(239,68,68,.12);color:var(--dan);border:1px solid rgba(239,68,68,.25);}
+.msg-box.success{background:rgba(34,197,94,.12);color:var(--ok);border:1px solid rgba(34,197,94,.25);}
+.msg-box.info{background:rgba(240,192,64,.08);color:var(--acc);border:1px solid rgba(240,192,64,.2);}
+.empty-msg{color:var(--mu);text-align:center;padding:2rem;font-size:.88rem;}
+.input-label{font-size:.72rem;font-weight:700;color:var(--mu);letter-spacing:.07em;margin-bottom:.35rem;display:block;}
+
+/* SPLASH */
+#splash{align-items:center;justify-content:center;padding:2rem;background:radial-gradient(ellipse at 50% 0%,rgba(240,192,64,.08) 0%,transparent 60%);}
+.splash-inner{animation:fadeUp .5s ease;max-width:460px;text-align:center;}
+.splash-logo{font-size:clamp(3rem,10vw,5.5rem);font-weight:800;background:var(--grad);-webkit-background-clip:text;-webkit-text-fill-color:transparent;line-height:1;letter-spacing:-.03em;}
+.splash-sub{font-size:.82rem;font-weight:700;letter-spacing:.15em;color:var(--mu);margin-top:.3rem;}
+.splash-tagline{color:var(--mu);font-size:.93rem;margin:.8rem 0 2rem;line-height:1.65;}
+.splash-features{display:flex;gap:.55rem;flex-wrap:wrap;justify-content:center;margin-bottom:1.5rem;}
+.sf-chip{background:var(--sur2);border:1px solid var(--bor);border-radius:999px;padding:.38rem .85rem;font-size:.76rem;color:var(--mu);}
+.splash-subjects{display:flex;gap:.5rem;flex-wrap:wrap;justify-content:center;margin-bottom:2rem;}
+
+/* PROFILE SELECT */
+#profileSelect{align-items:center;justify-content:center;padding:2rem;background:radial-gradient(ellipse at 50% 0%,rgba(167,139,250,.07) 0%,transparent 60%);}
+.ps-card{background:var(--sur);border:1px solid var(--bor);border-radius:14px;padding:2rem;width:100%;max-width:440px;animation:fadeUp .4s ease;}
+.profiles-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:.7rem;margin-bottom:1.2rem;}
+.profile-slot{background:var(--sur2);border:1px solid var(--bor);border-radius:10px;padding:1rem;text-align:center;cursor:pointer;transition:all .2s;position:relative;}
+.profile-slot:hover{border-color:var(--acc);transform:translateY(-2px);}
+.ps-avatar{font-size:2rem;margin-bottom:.4rem;}
+.ps-name{font-size:.85rem;font-weight:700;}
+.ps-stats{font-size:.7rem;color:var(--mu);margin-top:.2rem;}
+.ps-delete{position:absolute;top:.4rem;right:.4rem;background:none;border:none;color:var(--mu);cursor:pointer;font-size:.8rem;padding:.2rem;border-radius:3px;}
+.ps-delete:hover{color:var(--dan);}
+
+/* CREATE PROFILE */
+#createProfile{align-items:center;justify-content:center;padding:2rem;overflow-y:auto;background:radial-gradient(ellipse at 50% 0%,rgba(34,197,94,.06) 0%,transparent 60%);}
+.cp-card{background:var(--sur);border:1px solid var(--bor);border-radius:14px;padding:2rem;width:100%;max-width:440px;animation:fadeUp .4s ease;}
+.avatar-grid{display:flex;flex-wrap:wrap;gap:.5rem;margin:.5rem 0 1.1rem;}
+.av-btn{width:42px;height:42px;border-radius:8px;background:var(--sur2);border:2px solid var(--bor);font-size:1.3rem;cursor:pointer;display:flex;align-items:center;justify-content:center;transition:all .15s;}
+.av-btn.active{border-color:var(--acc);background:rgba(240,192,64,.1);}
+.pin-inputs{display:flex;gap:.7rem;justify-content:center;margin:.5rem 0 1.1rem;}
+.pin-input{width:50px;height:56px;text-align:center;font-size:1.4rem;font-weight:800;font-family:'JetBrains Mono',monospace;border-radius:8px;}
+.form-gap{display:flex;flex-direction:column;gap:.85rem;}
+
+/* PIN LOGIN */
+#pinLogin{align-items:center;justify-content:center;padding:2rem;background:radial-gradient(ellipse at 50% 0%,rgba(240,192,64,.06) 0%,transparent 60%);}
+.pin-card{background:var(--sur);border:1px solid var(--bor);border-radius:14px;padding:2rem;width:100%;max-width:380px;text-align:center;animation:fadeUp .4s ease;}
+.pin-avatar-big{font-size:3.5rem;margin-bottom:.5rem;}
+.pin-dots{display:flex;gap:.8rem;justify-content:center;margin:1.2rem 0;}
+.pin-dot{width:14px;height:14px;border-radius:50%;background:var(--bor);transition:background .2s;}
+.pin-dot.filled{background:var(--acc);}
+.pin-numpad{display:grid;grid-template-columns:repeat(3,1fr);gap:.6rem;max-width:240px;margin:0 auto;}
+.pin-key{background:var(--sur2);border:1px solid var(--bor);color:var(--tx);font-family:'JetBrains Mono',monospace;font-size:1.2rem;font-weight:700;padding:.9rem;border-radius:8px;cursor:pointer;transition:all .15s;}
+.pin-key:hover{background:var(--bor);border-color:var(--acc);}
+.pin-key.empty{background:none;border:none;cursor:default;}
+.pin-error{animation:shake .3s ease;}
+.forgot-link{background:none;border:none;color:var(--acc);font-family:'Syne',sans-serif;font-size:.82rem;font-weight:700;cursor:pointer;display:none;margin-top:.5rem;}
+.forgot-link.show{display:block;}
+
+/* FORGOT PIN */
+#forgotPin{align-items:center;justify-content:center;padding:2rem;background:radial-gradient(ellipse at 50% 0%,rgba(239,68,68,.05) 0%,transparent 60%);}
+.forgot-card{background:var(--sur);border:1px solid var(--bor);border-radius:14px;padding:2rem;width:100%;max-width:400px;animation:fadeUp .4s ease;}
+
+/* WELCOME */
+#welcome{align-items:center;justify-content:center;text-align:center;padding:2rem;background:radial-gradient(ellipse at center,rgba(167,139,250,.1) 0%,transparent 60%);}
+.welcome-card{animation:fadeUp .5s ease;max-width:460px;}
+.welcome-emoji{font-size:4rem;margin-bottom:1rem;}
+.welcome-card h1{font-size:2rem;font-weight:800;margin-bottom:.5rem;}
+.welcome-card h1 span{background:var(--grad2);-webkit-background-clip:text;-webkit-text-fill-color:transparent;}
+.welcome-btns{display:flex;gap:1rem;justify-content:center;flex-wrap:wrap;}
+
+/* GUIDE */
+#guide{padding:0;overflow-y:auto;}
+.guide-inner{max-width:660px;margin:0 auto;padding:2rem 1.5rem;}
+.guide-header{text-align:center;margin-bottom:2rem;}
+.guide-step{display:flex;gap:1.2rem;margin-bottom:1.5rem;animation:fadeUp .4s ease both;}
+.step-num{width:34px;height:34px;border-radius:50%;background:var(--grad);color:#000;display:flex;align-items:center;justify-content:center;font-size:.78rem;font-weight:800;flex-shrink:0;margin-top:.15rem;}
+.step-body h3{font-size:.93rem;font-weight:800;margin-bottom:.25rem;}
+.step-body p{font-size:.83rem;color:var(--mu);line-height:1.6;}
+.author-card{background:linear-gradient(135deg,rgba(167,139,250,.1),rgba(59,130,246,.08));border:1px solid rgba(167,139,250,.25);border-radius:14px;padding:2rem;text-align:center;margin-top:2rem;}
+.author-name{font-size:1.2rem;font-weight:800;background:var(--grad2);-webkit-background-clip:text;-webkit-text-fill-color:transparent;margin:.5rem 0 .8rem;}
+.contact-box{background:rgba(240,192,64,.07);border:1px solid rgba(240,192,64,.2);border-radius:8px;padding:.7rem 1rem;margin:.8rem 0;font-size:.85rem;}
+
+/* DASHBOARD */
+#dashboard{overflow-y:auto;}
+.dash-nav{background:rgba(8,9,13,.97);backdrop-filter:blur(12px);border-bottom:1px solid var(--bor);padding:.75rem 1rem;display:flex;align-items:center;justify-content:space-between;position:sticky;top:0;z-index:50;flex-shrink:0;}
+.dash-logo{font-size:1.1rem;font-weight:800;background:var(--grad);-webkit-background-clip:text;-webkit-text-fill-color:transparent;}
+.dash-nav-right{display:flex;align-items:center;gap:.4rem;}
+.nav-avatar{width:32px;height:32px;border-radius:50%;background:var(--sur2);border:2px solid var(--bor);font-size:1rem;cursor:pointer;display:flex;align-items:center;justify-content:center;transition:border-color .15s;}
+.nav-avatar:hover{border-color:var(--acc);}
+.dash-body{padding:1rem;max-width:900px;margin:0 auto;width:100%;}
+.dash-greeting{font-size:1.3rem;font-weight:800;margin-bottom:.3rem;}
+.dash-quote{color:var(--mu);font-size:.8rem;font-style:italic;line-height:1.5;margin-bottom:1.1rem;padding:.7rem 1rem;border-left:3px solid var(--acc);background:rgba(240,192,64,.04);border-radius:0 6px 6px 0;}
+.quick-stats{display:grid;grid-template-columns:repeat(3,1fr);gap:.65rem;margin-bottom:1.1rem;}
+.qs-card{background:var(--sur);border:1px solid var(--bor);border-radius:10px;padding:.9rem;text-align:center;}
+.qs-val{font-size:1.6rem;font-weight:800;background:var(--grad);-webkit-background-clip:text;-webkit-text-fill-color:transparent;}
+.qs-lab{font-size:.65rem;color:var(--mu);font-weight:700;letter-spacing:.06em;margin-top:.15rem;}
+.start-card{background:linear-gradient(135deg,rgba(240,192,64,.1),rgba(245,158,11,.05));border:1px solid rgba(240,192,64,.2);border-radius:12px;padding:1.2rem;margin-bottom:1.1rem;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:.8rem;}
+.start-card-info h3{font-size:.95rem;font-weight:800;margin-bottom:.2rem;}
+.start-card-info p{font-size:.78rem;color:var(--mu);}
+.start-card-btns{display:flex;gap:.5rem;flex-wrap:wrap;}
+.dash-tabs{display:flex;gap:.3rem;margin-bottom:.9rem;border-bottom:1px solid var(--bor);padding-bottom:.45rem;overflow-x:auto;}
+.dash-tab-btn{background:none;border:none;color:var(--mu);font-family:'Syne',sans-serif;font-size:.82rem;font-weight:700;padding:.42rem .85rem;cursor:pointer;border-radius:5px;transition:all .15s;white-space:nowrap;}
+.dash-tab-btn.active{background:rgba(240,192,64,.1);color:var(--acc);}
+.dash-tab{display:none;}
+.dash-tab.active{display:block;}
+
+/* HISTORY */
+.hist-card{background:var(--sur);border:1px solid var(--bor);border-radius:8px;padding:.9rem;margin-bottom:.55rem;}
+.hc-row{display:flex;justify-content:space-between;align-items:center;margin-bottom:.55rem;flex-wrap:wrap;gap:.3rem;}
+.hc-date{font-family:'JetBrains Mono',monospace;font-size:.68rem;color:var(--mu);}
+.hc-score{font-size:.92rem;font-weight:800;}
+.hc-bars{display:grid;grid-template-columns:repeat(5,1fr);gap:.3rem;}
+.hcb{text-align:center;}
+.hcb-lbl{font-size:.56rem;font-weight:700;margin-bottom:.18rem;}
+.hcb-bar{height:4px;background:var(--bor);border-radius:999px;overflow:hidden;margin-bottom:.18rem;}
+.hcb-val{font-size:.6rem;color:var(--mu);}
+
+/* LEADERBOARD */
+.lb-row{display:flex;align-items:center;gap:.75rem;padding:.75rem .9rem;background:var(--sur);border:1px solid var(--bor);border-radius:8px;margin-bottom:.45rem;}
+.lb-row.lb-top{border-color:rgba(240,192,64,.3);background:rgba(240,192,64,.04);}
+.lb-rank{font-family:'JetBrains Mono',monospace;font-size:.88rem;min-width:26px;font-weight:700;}
+.lb-info{flex:1;}
+.lb-date{font-size:.66rem;color:var(--mu);}
+.lb-score{font-weight:800;font-size:.95rem;color:var(--acc);}
+
+/* BADGES */
+.badges-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:.7rem;}
+.badge-card{background:var(--sur);border:1px solid var(--bor);border-radius:10px;padding:1rem;text-align:center;transition:all .2s;position:relative;overflow:hidden;}
+.badge-card.earned{border-color:rgba(240,192,64,.4);background:linear-gradient(135deg,rgba(240,192,64,.07),rgba(245,158,11,.03));}
+.badge-card.locked{opacity:.45;filter:grayscale(.8);}
+.badge-icon{font-size:2rem;margin-bottom:.4rem;display:block;}
+.badge-name{font-size:.7rem;font-weight:800;letter-spacing:.04em;margin-bottom:.2rem;}
+.badge-desc{font-size:.6rem;color:var(--mu);line-height:1.4;}
+.badge-earned-mark{position:absolute;top:.3rem;right:.3rem;font-size:.7rem;}
+.badge-card.earned::before{content:'';position:absolute;inset:0;background:linear-gradient(135deg,rgba(240,192,64,.05),transparent);pointer-events:none;}
+
+/* BADGE POPUP */
+#badgePopup{display:none;position:fixed;inset:0;background:rgba(0,0,0,.85);z-index:700;align-items:center;justify-content:center;flex-direction:column;gap:1rem;}
+#badgePopup.show{display:flex;animation:fadeIn .3s ease;}
+.bp-inner{text-align:center;animation:badgePop .6s cubic-bezier(.34,1.56,.64,1) both;}
+.bp-icon{font-size:5rem;animation:float 2s ease-in-out infinite;display:block;margin-bottom:1rem;}
+.bp-title{font-size:1.5rem;font-weight:800;background:var(--grad);-webkit-background-clip:text;-webkit-text-fill-color:transparent;}
+.bp-name{font-size:1.1rem;font-weight:800;margin:.3rem 0;}
+.bp-desc{color:var(--mu);font-size:.88rem;}
+
+/* QUIZ */
+#quiz{flex-direction:column;height:100vh;height:100dvh;overflow:hidden;}
+.quiz-header{
+  flex-shrink:0;background:rgba(8,9,13,.97);backdrop-filter:blur(12px);
+  border-bottom:1px solid var(--bor);
+  padding:.6rem .75rem;
+  display:flex;align-items:center;gap:.4rem;flex-wrap:nowrap;
+  z-index:50;overflow-x:auto;
+}
+.timer-box{
+  display:flex;align-items:center;gap:.4rem;
+  font-family:'JetBrains Mono',monospace;font-size:.9rem;font-weight:500;
+  background:var(--sur2);border:1px solid var(--bor);
+  padding:.38rem .7rem;border-radius:6px;cursor:pointer;
+  user-select:none;transition:all .2s;flex-shrink:0;
+}
+.timer-box.warn{border-color:var(--dan);color:var(--dan);}
+.timer-box.paused{border-color:var(--acc);color:var(--acc);}
+.timer-dot{width:6px;height:6px;border-radius:50%;background:var(--ok);animation:pulse 1.2s infinite;flex-shrink:0;}
+.timer-box.warn .timer-dot{background:var(--dan);}
+.timer-box.paused .timer-dot{background:var(--acc);animation:none;}
+.hdr-right{margin-left:auto;display:flex;align-items:center;gap:.35rem;flex-shrink:0;}
+.prog-wrap{width:60px;height:3px;background:var(--bor);border-radius:999px;overflow:hidden;}
+#qProgBar{height:100%;background:var(--grad);border-radius:999px;transition:width .3s;}
+.hdr-btn{
+  background:var(--sur2);border:1px solid var(--bor);color:var(--tx);
+  font-family:'Syne',sans-serif;font-size:.75rem;font-weight:700;
+  padding:.4rem .55rem;border-radius:5px;cursor:pointer;
+  transition:border-color .15s;display:flex;align-items:center;gap:.25rem;
+  white-space:nowrap;flex-shrink:0;min-height:34px;
+}
+.hdr-btn:hover{border-color:var(--acc);}
+.nav-dd-wrap{position:relative;flex-shrink:0;}
+.nav-dd-btn{
+  display:flex;align-items:center;gap:.3rem;
+  background:var(--sur2);border:1px solid var(--bor);color:var(--tx);
+  font-family:'Syne',sans-serif;font-size:.75rem;font-weight:700;
+  padding:.4rem .55rem;border-radius:5px;cursor:pointer;
+  transition:border-color .15s;white-space:nowrap;min-height:34px;
+}
+.nav-dd-btn:hover,.nav-dd-btn.open{border-color:var(--acc);}
+.nav-dd-menu{
+  position:absolute;top:calc(100%+4px);left:0;
+  background:var(--sur);border:1px solid var(--bor);border-radius:8px;
+  min-width:200px;z-index:200;box-shadow:0 8px 30px rgba(0,0,0,.6);
+  overflow:hidden;max-height:60vh;overflow-y:auto;animation:fadeUp .15s ease;
+}
+.dd-subj{padding:.6rem .9rem;display:flex;align-items:center;justify-content:space-between;cursor:pointer;transition:background .1s;font-size:.82rem;font-weight:700;}
+.dd-subj:hover{background:var(--sur2);}
+.dd-panel{display:none;padding:.5rem;flex-wrap:wrap;gap:.3rem;background:rgba(0,0,0,.2);border-top:1px solid var(--bor);}
+.dd-panel.open{display:flex;}
+.dd-qbtn{width:32px;height:32px;border-radius:4px;background:var(--bor);border:none;color:var(--tx);font-family:'JetBrains Mono',monospace;font-size:.7rem;cursor:pointer;display:flex;align-items:center;justify-content:center;transition:background .1s;}
+.dd-qbtn:hover,.dd-qbtn.current{background:var(--acc);color:#000;}
+.dd-qbtn.answered{background:rgba(240,192,64,.25);color:var(--acc);}
+.dd-qbtn.flagged{background:rgba(239,68,68,.2);color:var(--dan);}
+
+/* QUIZ BODY */
+.quiz-body{
+  flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;
+  padding:1rem;max-width:820px;margin:0 auto;width:100%;
+}
+.question-card{background:var(--sur);border:1px solid var(--bor);border-radius:12px;padding:1.3rem;margin-bottom:.9rem;animation:fadeUp .2s ease;}
+.q-meta{display:flex;align-items:center;gap:.5rem;margin-bottom:.85rem;flex-wrap:wrap;}
+.q-num{font-family:'JetBrains Mono',monospace;font-size:.75rem;color:var(--mu);}
+.q-subj{font-size:.7rem;font-weight:700;letter-spacing:.07em;padding:.2rem .55rem;border-radius:3px;}
+.flag-btn{margin-left:auto;background:none;border:1px solid var(--bor);color:var(--mu);font-size:.75rem;font-weight:700;padding:.25rem .7rem;border-radius:4px;cursor:pointer;transition:all .15s;font-family:'Syne',sans-serif;}
+.flag-btn:hover,.flag-btn.flagged{border-color:var(--dan);color:var(--dan);background:rgba(239,68,68,.07);}
+.q-text{font-size:1rem;line-height:1.7;font-weight:600;}
+.options{display:flex;flex-direction:column;gap:.6rem;margin-top:1rem;}
+.opt-btn{
+  display:flex;align-items:center;gap:.85rem;
+  background:var(--sur2);border:1px solid var(--bor);border-radius:8px;
+  padding:.9rem 1rem;cursor:pointer;text-align:left;color:var(--tx);
+  font-family:'Syne',sans-serif;font-size:.93rem;transition:all .15s;width:100%;
+  min-height:52px;-webkit-tap-highlight-color:transparent;
+}
+.opt-btn:active{border-color:rgba(240,192,64,.45);background:rgba(240,192,64,.04);}
+.opt-btn.selected{border-color:var(--acc);background:rgba(240,192,64,.09);}
+.opt-letter{width:28px;height:28px;border-radius:50%;background:var(--bor);display:flex;align-items:center;justify-content:center;font-size:.72rem;font-weight:800;flex-shrink:0;font-family:'JetBrains Mono',monospace;transition:all .15s;}
+.opt-btn.selected .opt-letter{background:var(--acc);color:#000;}
+.nav-row{
+  flex-shrink:0;display:flex;justify-content:space-between;align-items:center;
+  padding:.75rem 1rem;border-top:1px solid var(--bor);
+  background:rgba(8,9,13,.97);backdrop-filter:blur(8px);gap:.5rem;
+}
+.btn-nav{
+  background:var(--sur2);border:1px solid var(--bor);color:var(--tx);
+  font-family:'Syne',sans-serif;font-size:.88rem;font-weight:700;
+  padding:.65rem 1.2rem;border-radius:8px;cursor:pointer;transition:border-color .15s;
+  min-height:44px;-webkit-tap-highlight-color:transparent;
+}
+.btn-nav:active{border-color:var(--acc);}
+.btn-nav:disabled{opacity:.3;cursor:not-allowed;}
+
+/* PALETTE — scrollable */
+#palettePanel{display:none;position:fixed;bottom:65px;left:50%;transform:translateX(-50%);background:var(--sur);border:1px solid var(--bor);border-radius:10px;padding:.85rem;z-index:300;box-shadow:0 8px 40px rgba(0,0,0,.65);max-width:92vw;width:340px;animation:fadeUp .2s ease;}
+#palettePanel.show{display:block;}
+.pal-header{font-size:.66rem;font-weight:800;letter-spacing:.08em;color:var(--mu);margin-bottom:.55rem;display:flex;justify-content:space-between;align-items:center;}
+.pal-header button{background:none;border:none;color:var(--mu);cursor:pointer;font-size:.9rem;}
+#palette{display:flex;flex-wrap:wrap;gap:.28rem;max-height:160px;overflow-y:auto;padding-right:2px;}
+#palette::-webkit-scrollbar{width:3px;}
+#palette::-webkit-scrollbar-thumb{background:var(--bor);border-radius:999px;}
+.pal-btn{width:27px;height:27px;border-radius:4px;background:var(--bor);border:1px solid transparent;color:var(--tx);font-family:'JetBrains Mono',monospace;font-size:.62rem;cursor:pointer;display:flex;align-items:center;justify-content:center;transition:all .1s;flex-shrink:0;}
+.pal-btn:hover{border-color:var(--acc);}
+.pal-btn.answered{background:rgba(240,192,64,.25);color:var(--acc);}
+.pal-btn.flagged{background:rgba(239,68,68,.2);color:var(--dan);}
+.pal-btn.skipped-p{background:rgba(107,114,128,.18);}
+.pal-btn.current{box-shadow:0 0 0 2px var(--acc);}
+.pal-legend{display:flex;gap:.6rem;margin-top:.55rem;flex-wrap:wrap;}
+.pl-item{display:flex;align-items:center;gap:.28rem;font-size:.6rem;color:var(--mu);}
+.pl-dot{width:7px;height:7px;border-radius:2px;}
+
+/* PAUSE */
+#pauseOverlay{display:none;position:fixed;inset:0;background:rgba(8,9,13,.94);z-index:500;align-items:center;justify-content:center;text-align:center;flex-direction:column;gap:1.2rem;}
+#pauseOverlay.show{display:flex;animation:fadeIn .2s ease;}
+
+/* CALC */
+#calcFloat{display:none;position:fixed;bottom:70px;right:10px;z-index:400;background:var(--sur);border:1px solid var(--bor);border-radius:12px;padding:.85rem;box-shadow:0 8px 40px rgba(0,0,0,.7);width:200px;}
+#calcFloat.show{display:block;animation:slideIn .2s ease;}
+.calc-title{font-size:.63rem;font-weight:800;letter-spacing:.1em;color:var(--mu);margin-bottom:.5rem;display:flex;justify-content:space-between;align-items:center;}
+.calc-title button{background:none;border:none;color:var(--mu);cursor:pointer;}
+#calcDisp{width:100%;background:var(--sur2);border:1px solid var(--bor);border-radius:5px;padding:.5rem .7rem;font-family:'JetBrains Mono',monospace;font-size:1.1rem;text-align:right;color:var(--tx);margin-bottom:.5rem;min-height:38px;word-break:break-all;}
+.calc-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:.3rem;}
+.cbtn{background:var(--sur2);border:1px solid var(--bor);color:var(--tx);font-family:'JetBrains Mono',monospace;font-size:.82rem;font-weight:700;padding:.5rem;border-radius:4px;cursor:pointer;transition:background .1s;}
+.cbtn:hover{background:var(--bor);}
+.cbtn.op{color:var(--acc);}
+.cbtn.eq{background:var(--grad);color:#000;border:none;}
+.cbtn.cl{color:var(--dan);}
+
+/* FLAG PANEL */
+#flagPanel{display:none;position:fixed;top:0;right:0;width:260px;height:100vh;background:var(--sur);border-left:1px solid var(--bor);z-index:400;overflow-y:auto;padding:1rem;}
+#flagPanel.show{display:block;animation:slideIn .25s ease;}
+.fp-header{font-size:.76rem;font-weight:800;letter-spacing:.07em;margin-bottom:.85rem;display:flex;justify-content:space-between;align-items:center;}
+.fp-header button{background:none;border:none;color:var(--mu);cursor:pointer;font-size:1rem;}
+.flag-item{background:var(--sur2);border:1px solid var(--bor);border-left:3px solid var(--dan);border-radius:6px;padding:.65rem;margin-bottom:.42rem;cursor:pointer;transition:border-color .15s;}
+.flag-item:hover{border-left-color:var(--acc);}
+.fi-meta{font-size:.63rem;color:var(--mu);margin-bottom:.18rem;font-family:'JetBrains Mono',monospace;}
+.fi-q{font-size:.76rem;line-height:1.42;font-weight:600;}
+
+/* MODALS */
+.modal-ov{display:none;position:fixed;inset:0;background:rgba(0,0,0,.82);z-index:600;align-items:center;justify-content:center;padding:1rem;overflow-y:auto;}
+.modal-ov.show{display:flex;}
+.modal-box{background:var(--sur);border:1px solid var(--bor);border-radius:14px;padding:1.8rem;max-width:400px;width:100%;text-align:center;animation:fadeUp .25s ease;}
+.modal-box h2{font-size:1.25rem;font-weight:800;margin-bottom:.5rem;}
+.modal-box p{color:var(--mu);font-size:.85rem;line-height:1.6;margin-bottom:1.2rem;}
+.modal-btns{display:flex;gap:.6rem;justify-content:center;flex-wrap:wrap;}
+.modal-cancel{background:var(--sur2);color:var(--tx);border:1px solid var(--bor);font-family:'Syne',sans-serif;font-size:.83rem;font-weight:700;padding:.62rem 1.2rem;border-radius:6px;cursor:pointer;}
+.modal-cancel:hover{border-color:var(--acc);}
+.skip-num{font-size:2.5rem;font-weight:800;color:var(--dan);line-height:1;margin:.3rem 0;}
+
+/* CONFIG */
+.cfg-modal{background:var(--sur);border:1px solid var(--bor);border-radius:14px;padding:1.7rem;width:100%;max-width:480px;animation:fadeUp .25s ease;max-height:88vh;overflow-y:auto;}
+.cfg-section{margin-bottom:1.3rem;}
+.cfg-section h3{font-size:.7rem;font-weight:800;letter-spacing:.08em;color:var(--mu);margin-bottom:.75rem;}
+.subj-toggles{display:flex;flex-direction:column;gap:.45rem;}
+.subj-toggle-row{display:flex;align-items:center;gap:.7rem;background:var(--sur2);border:1px solid var(--bor);border-radius:8px;padding:.65rem .85rem;cursor:grab;transition:border-color .15s;user-select:none;}
+.subj-toggle-row.dragging{opacity:.5;border-color:var(--acc);}
+.subj-toggle-row.drag-over{border-color:var(--acc);background:rgba(240,192,64,.05);}
+.subj-toggle-row.disabled{opacity:.45;}
+.drag-handle{color:var(--mu);font-size:.88rem;cursor:grab;flex-shrink:0;}
+.subj-toggle-name{flex:1;}
+.subj-q-input{width:58px;background:var(--bg);border:1px solid var(--bor);color:var(--tx);font-family:'JetBrains Mono',monospace;font-size:.83rem;padding:.32rem .48rem;border-radius:5px;text-align:center;outline:none;}
+.subj-q-input:focus{border-color:var(--acc);}
+.toggle-switch{width:34px;height:18px;background:var(--bor);border-radius:999px;cursor:pointer;position:relative;transition:background .2s;flex-shrink:0;border:none;}
+.toggle-switch.on{background:var(--acc);}
+.toggle-switch::after{content:'';position:absolute;top:2px;left:2px;width:14px;height:14px;border-radius:50%;background:#fff;transition:transform .2s;}
+.toggle-switch.on::after{transform:translateX(16px);}
+.cfg-time-row{display:flex;align-items:center;gap:.7rem;}
+.cfg-time-row input{max-width:85px;text-align:center;}
+.cfg-time-unit{color:var(--mu);font-size:.83rem;}
+.arrangement-opts{display:flex;gap:.55rem;flex-wrap:wrap;}
+.arr-opt{background:var(--sur2);border:2px solid var(--bor);border-radius:8px;padding:.62rem .9rem;font-size:.8rem;font-weight:700;cursor:pointer;transition:all .15s;}
+.arr-opt.selected{border-color:var(--acc);background:rgba(240,192,64,.08);color:var(--acc);}
+.cfg-summary{background:rgba(240,192,64,.06);border:1px solid rgba(240,192,64,.2);border-radius:8px;padding:.72rem .9rem;font-size:.78rem;color:var(--mu);margin-top:.9rem;line-height:1.7;}
+.cfg-summary strong{color:var(--acc);}
+
+/* RESULTS */
+#results{overflow-y:auto;}
+.res-action-bar{display:flex;gap:.55rem;justify-content:center;flex-wrap:wrap;padding:.9rem;background:rgba(8,9,13,.97);border-bottom:1px solid var(--bor);position:sticky;top:0;z-index:50;backdrop-filter:blur(12px);}
+.res-inner{max-width:860px;margin:0 auto;padding:1.3rem;}
+.res-header{text-align:center;margin-bottom:1.1rem;}
+.score-ring-wrap{display:flex;justify-content:center;margin:.9rem 0;}
+.score-ring{position:relative;width:120px;height:120px;}
+.score-ring svg{transform:rotate(-90deg);}
+.score-num{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;font-size:1.6rem;font-weight:800;}
+.score-num span{font-size:.65rem;color:var(--mu);font-weight:600;}
+.stats-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:.55rem;margin:.9rem 0;}
+.stat-card{background:var(--sur);border:1px solid var(--bor);border-radius:8px;padding:.82rem;text-align:center;}
+.sc-val{font-size:1.3rem;font-weight:800;}
+.sc-lab{font-size:.63rem;color:var(--mu);font-weight:700;letter-spacing:.05em;margin-top:.18rem;}
+.subj-breakdown{display:grid;grid-template-columns:repeat(auto-fit,minmax(125px,1fr));gap:.55rem;margin:.9rem 0;}
+.subj-card{background:var(--sur);border:1px solid var(--bor);border-radius:8px;padding:.8rem;}
+.sn{font-size:.63rem;font-weight:800;letter-spacing:.07em;margin-bottom:.3rem;}
+.subj-bar-wrap{height:4px;background:var(--bor);border-radius:999px;overflow:hidden;margin:.28rem 0;}
+.sv{font-size:.72rem;color:var(--mu);}
+.filter-row{display:flex;gap:.38rem;flex-wrap:wrap;margin-bottom:.65rem;}
+.filter-btn{background:var(--sur2);border:1px solid var(--bor);color:var(--mu);font-family:'Syne',sans-serif;font-size:.72rem;font-weight:700;padding:.3rem .72rem;border-radius:999px;cursor:pointer;transition:all .15s;}
+.filter-btn.active{background:rgba(240,192,64,.13);color:var(--acc);border-color:rgba(240,192,64,.35);}
+.rev-card{background:var(--sur);border:1px solid var(--bor);border-radius:8px;padding:1rem;margin-bottom:.65rem;border-left:4px solid var(--bor);}
+.rev-card.correct{border-left-color:var(--ok);}
+.rev-card.wrong{border-left-color:var(--dan);}
+.rev-card.skipped{border-left-color:var(--mu);}
+.rev-q-meta{display:flex;align-items:center;gap:.42rem;margin-bottom:.5rem;flex-wrap:wrap;}
+.rev-status{font-size:.64rem;font-weight:800;letter-spacing:.05em;padding:.16rem .5rem;border-radius:3px;}
+.rev-status.correct{background:rgba(34,197,94,.13);color:var(--ok);}
+.rev-status.wrong{background:rgba(239,68,68,.13);color:var(--dan);}
+.rev-status.skipped{background:rgba(107,114,128,.13);color:var(--mu);}
+.rev-q-text{font-size:.86rem;line-height:1.6;font-weight:600;margin-bottom:.6rem;}
+.rev-opts{display:flex;flex-direction:column;gap:.3rem;}
+.rev-opt{padding:.45rem .78rem;border-radius:4px;font-size:.78rem;display:flex;align-items:center;gap:.48rem;background:var(--sur2);border:1px solid var(--bor);}
+.rev-opt.is-correct{background:rgba(34,197,94,.07);border-color:var(--ok);color:var(--ok);}
+.rev-opt.is-wrong{background:rgba(239,68,68,.07);border-color:var(--dan);color:var(--dan);}
+.exp-box{margin-top:.55rem;padding:.65rem .8rem;background:rgba(240,192,64,.04);border:1px solid rgba(240,192,64,.15);border-radius:5px;font-size:.76rem;line-height:1.6;color:#d1d5db;}
+.exp-box strong{color:var(--acc);font-size:.63rem;letter-spacing:.05em;display:block;margin-bottom:.2rem;}
+
+/* RESULT CARD (shareable) */
+#resultCardModal{display:none;position:fixed;inset:0;background:rgba(0,0,0,.9);z-index:650;overflow-y:auto;align-items:flex-start;justify-content:center;padding:1rem;}
+#resultCardModal.show{display:flex;}
+.rc-wrap{max-width:380px;width:100%;margin:auto;}
+.result-card{background:linear-gradient(145deg,#0d0f1a,#12152a);border:1px solid rgba(240,192,64,.3);border-radius:20px;padding:1.8rem;position:relative;overflow:hidden;}
+.rc-bg1{position:absolute;width:200px;height:200px;border-radius:50%;background:radial-gradient(circle,rgba(240,192,64,.12),transparent);top:-60px;right:-60px;pointer-events:none;}
+.rc-bg2{position:absolute;width:150px;height:150px;border-radius:50%;background:radial-gradient(circle,rgba(167,139,250,.1),transparent);bottom:-40px;left:-40px;pointer-events:none;}
+.rc-header{display:flex;align-items:center;justify-content:space-between;margin-bottom:1.5rem;}
+.rc-logo{font-size:1rem;font-weight:800;background:var(--grad);-webkit-background-clip:text;-webkit-text-fill-color:transparent;}
+.rc-date{font-family:'JetBrains Mono',monospace;font-size:.65rem;color:var(--mu);}
+.rc-profile{text-align:center;margin-bottom:1.5rem;}
+.rc-avatar{font-size:2.8rem;margin-bottom:.3rem;}
+.rc-name{font-size:1rem;font-weight:800;}
+.rc-score-ring{display:flex;justify-content:center;margin:1rem 0;}
+.rc-stats{display:grid;grid-template-columns:repeat(3,1fr);gap:.5rem;margin:1rem 0;}
+.rc-stat{background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.08);border-radius:8px;padding:.6rem;text-align:center;}
+.rc-stat-val{font-size:1.1rem;font-weight:800;}
+.rc-stat-lab{font-size:.58rem;color:var(--mu);font-weight:700;letter-spacing:.05em;margin-top:.1rem;}
+.rc-subj-bars{margin:1rem 0;}
+.rc-subj-row{display:flex;align-items:center;gap:.6rem;margin-bottom:.5rem;}
+.rc-subj-label{font-size:.65rem;font-weight:700;width:55px;flex-shrink:0;}
+.rc-subj-bar-bg{flex:1;height:6px;background:rgba(255,255,255,.08);border-radius:999px;overflow:hidden;}
+.rc-subj-bar-fill{height:100%;border-radius:999px;transition:width 1s ease;}
+.rc-subj-pct{font-size:.63rem;font-weight:700;width:32px;text-align:right;flex-shrink:0;}
+.rc-msg{background:linear-gradient(135deg,rgba(240,192,64,.1),rgba(245,158,11,.05));border:1px solid rgba(240,192,64,.2);border-radius:10px;padding:.8rem 1rem;text-align:center;margin:1rem 0;font-size:.8rem;font-style:italic;color:#e8eaf0;line-height:1.5;}
+.rc-badges{display:flex;gap:.4rem;flex-wrap:wrap;justify-content:center;margin:.8rem 0;}
+.rc-badge-chip{background:rgba(240,192,64,.1);border:1px solid rgba(240,192,64,.2);border-radius:999px;padding:.22rem .65rem;font-size:.65rem;font-weight:700;color:var(--acc);}
+.rc-footer{text-align:center;margin-top:1.2rem;font-size:.65rem;color:var(--mu);}
+.rc-footer span{color:var(--acc);font-weight:700;}
+.rc-shimmer{position:absolute;inset:0;background:linear-gradient(90deg,transparent,rgba(240,192,64,.04),transparent);background-size:200% 100%;animation:shimmer 3s infinite;pointer-events:none;}
+
+/* PROFILE PAGE */
+#profilePage{overflow-y:auto;}
+.prof-inner{max-width:580px;margin:0 auto;padding:1.4rem;}
+.prof-hero{background:linear-gradient(135deg,rgba(240,192,64,.09),rgba(167,139,250,.07));border:1px solid rgba(240,192,64,.18);border-radius:12px;padding:1.3rem;text-align:center;margin-bottom:1.1rem;}
+.ph-av{font-size:3rem;margin-bottom:.35rem;}
+.ph-name{font-size:1.1rem;font-weight:800;}
+.ph-join{font-size:.7rem;color:var(--mu);margin-top:.25rem;}
+.ph-stats{display:grid;grid-template-columns:repeat(3,1fr);gap:.55rem;margin-top:.85rem;}
+.phs-card{background:rgba(0,0,0,.2);border-radius:7px;padding:.6rem;text-align:center;}
+.phs-val{font-size:1rem;font-weight:800;color:var(--acc);}
+.phs-lab{font-size:.6rem;color:var(--mu);font-weight:700;letter-spacing:.05em;}
+.prof-section{background:var(--sur);border:1px solid var(--bor);border-radius:10px;padding:1rem;margin-bottom:.85rem;}
+.prof-section h3{font-size:.7rem;font-weight:800;letter-spacing:.08em;color:var(--mu);margin-bottom:.85rem;}
+.av-grid{display:flex;flex-wrap:wrap;gap:.42rem;margin-bottom:.65rem;}
+.av-pick{width:38px;height:38px;border-radius:7px;background:var(--sur2);border:2px solid var(--bor);font-size:1.15rem;cursor:pointer;display:flex;align-items:center;justify-content:center;transition:all .15s;}
+.av-pick.active{border-color:var(--acc);background:rgba(240,192,64,.1);}
+.input-row{display:flex;gap:.5rem;align-items:flex-end;}
+.input-row input{flex:1;}
+.pin-change-grid{display:flex;gap:.45rem;justify-content:center;margin:.45rem 0 .72rem;}
+.pin-change-input{width:44px;height:48px;text-align:center;font-size:1.2rem;font-weight:800;font-family:'JetBrains Mono',monospace;border-radius:7px;}
+.switch-profile-btn{display:block;width:100%;background:none;border:1px dashed var(--bor);color:var(--mu);font-family:'Syne',sans-serif;font-size:.83rem;font-weight:700;padding:.7rem;border-radius:8px;cursor:pointer;transition:all .15s;margin-bottom:.75rem;}
+.switch-profile-btn:hover{border-color:var(--acc);color:var(--acc);}
+
+/* SHARE MODAL */
+.share-modal{background:var(--sur);border:1px solid var(--bor);border-radius:14px;padding:1.8rem;width:100%;max-width:460px;animation:fadeUp .25s ease;max-height:88vh;overflow-y:auto;}
+.share-step{display:flex;gap:.9rem;margin-bottom:1.1rem;align-items:flex-start;}
+.share-step-num{width:26px;height:26px;border-radius:50%;background:var(--grad);color:#000;font-size:.73rem;font-weight:800;display:flex;align-items:center;justify-content:center;flex-shrink:0;margin-top:.1rem;}
+.share-step-body h4{font-size:.86rem;font-weight:800;margin-bottom:.18rem;}
+.share-step-body p{font-size:.78rem;color:var(--mu);line-height:1.5;}
+.share-link-box{background:var(--sur2);border:1px solid var(--bor);border-radius:6px;padding:.55rem .85rem;font-family:'JetBrains Mono',monospace;font-size:.73rem;color:var(--acc);word-break:break-all;margin:.35rem 0;}
+.copy-code-area{background:var(--sur2);border:1px solid var(--bor);border-radius:6px;padding:.55rem;font-family:'JetBrains Mono',monospace;font-size:.6rem;color:var(--mu);max-height:80px;overflow:hidden;margin:.35rem 0;word-break:break-all;}
+
+/* ── MOBILE RESPONSIVE ── */
+@media(max-width:600px){
+  /* General */
+  body{font-size:15px;}
+
+  /* Splash */
+  .splash-logo{font-size:3rem;}
+  .splash-features{gap:.4rem;}
+  .sf-chip{font-size:.72rem;padding:.32rem .7rem;}
+
+  /* Dashboard */
+  .dash-nav{padding:.65rem .85rem;}
+  .dash-logo{font-size:1rem;}
+  .dash-body{padding:.85rem;}
+  .dash-greeting{font-size:1.15rem;}
+  .quick-stats{grid-template-columns:repeat(3,1fr);gap:.5rem;}
+  .qs-val{font-size:1.3rem;}
+  .qs-lab{font-size:.6rem;}
+  .start-card{padding:1rem;flex-direction:column;align-items:flex-start;}
+  .start-card-btns{width:100%;justify-content:stretch;}
+  .start-card-btns button{flex:1;}
+  .dash-tabs{gap:.2rem;}
+  .dash-tab-btn{font-size:.78rem;padding:.4rem .65rem;}
+
+  /* Buttons */
+  .btn-main{font-size:.9rem;padding:.82rem 1.5rem;}
+  .btn-sec{font-size:.85rem;padding:.75rem 1.2rem;}
+  .btn-danger{font-size:.85rem;padding:.75rem 1.2rem;}
+
+  /* Quiz header */
+  .quiz-header{padding:.5rem .6rem;gap:.3rem;}
+  .timer-box{font-size:.82rem;padding:.32rem .6rem;}
+  .prog-wrap{width:50px;}
+  .hdr-btn{font-size:.7rem;padding:.35rem .45rem;min-height:32px;}
+  .nav-dd-btn{font-size:.7rem;padding:.35rem .45rem;min-height:32px;}
+
+  /* Question card */
+  .question-card{padding:1.1rem;}
+  .q-text{font-size:.95rem;line-height:1.68;}
+  .opt-btn{font-size:.9rem;padding:.82rem .9rem;}
+  .opt-letter{width:26px;height:26px;font-size:.7rem;}
+
+  /* Nav row */
+  .nav-row{padding:.6rem .75rem;}
+  .btn-nav{font-size:.83rem;padding:.6rem 1rem;}
+
+  /* Results action bar */
+  .res-action-bar{padding:.7rem .75rem;gap:.4rem;}
+  .res-action-bar button{font-size:.78rem;padding:.6rem .75rem;}
+
+  /* Stats */
+  .stats-grid{grid-template-columns:repeat(3,1fr);gap:.45rem;}
+  .sc-val{font-size:1.2rem;}
+  .sc-lab{font-size:.6rem;}
+
+  /* Profile */
+  .prof-inner{padding:1rem;}
+
+  /* Modals */
+  .modal-box{padding:1.4rem;}
+  .cfg-modal{padding:1.4rem;}
+  .share-modal{padding:1.4rem;}
+
+  /* Palette */
+  #palettePanel{width:calc(100vw - 2rem);left:1rem;transform:none;}
+  #palette{max-height:140px;}
+  .pal-btn{width:30px;height:30px;font-size:.68rem;}
+
+  /* Flag panel */
+  #flagPanel{width:100%;}
+
+  /* Badges */
+  .badges-grid{grid-template-columns:repeat(2,1fr);}
+  .badge-icon{font-size:1.7rem;}
+  .badge-name{font-size:.68rem;}
+  .badge-desc{font-size:.58rem;}
+
+  /* Pin numpad */
+  .pin-numpad{max-width:220px;}
+  .pin-key{padding:.82rem;font-size:1.1rem;}
+  .pin-dot{width:13px;height:13px;}
+
+  /* Result card */
+  .rc-wrap{max-width:100%;}
+  .result-card{padding:1.4rem;}
+}
+
+@media(max-width:360px){
+  body{font-size:14px;}
+  .quick-stats{grid-template-columns:repeat(3,1fr);}
+  .qs-val{font-size:1.1rem;}
+  .stats-grid{grid-template-columns:repeat(2,1fr);}
+  .badges-grid{grid-template-columns:repeat(2,1fr);}
+  .res-action-bar button{font-size:.72rem;padding:.55rem .6rem;}
+}
+</style>
+</head>
+<body id="artifacts-component-root-html">
+<div id="app">
+
+<!-- SPLASH -->
+<div id="splash" class="screen">
+  <div class="splash-inner" style="margin:auto;padding:2rem;">
+    <div class="splash-logo">ExamEdge</div>
+    <div class="splash-sub">Academic Excellence Platform</div>
+    <p class="splash-tagline">Master your subjects. Track your growth.<br>Achieve academic excellence.</p>
+    <div class="splash-features">
+      <span class="sf-chip">📝 Configurable Exams</span>
+      <span class="sf-chip">⏱ Custom Timer</span>
+      <span class="sf-chip">📊 Deep Analytics</span>
+      <span class="sf-chip">🏆 Badges</span>
+      <span class="sf-chip">🔐 PIN Login</span>
+    </div>
+    <div class="splash-subjects">
+      <span class="subj-tag s-math">MATHEMATICS</span>
+      <span class="subj-tag s-eng">ENGLISH</span>
+      <span class="subj-tag s-bio">BIOLOGY</span>
+      <span class="subj-tag s-phy">PHYSICS</span>
+      <span class="subj-tag s-chem">CHEMISTRY</span>
+    </div>
+    <button class="btn-main" onclick="EE.goToProfilesScreen()">Get Started →</button>
+  </div>
+</div>
+
+<!-- PROFILE SELECT -->
+<div id="profileSelect" class="screen">
+  <div class="ps-card" style="margin:auto;">
+    <h2 style="font-size:1.3rem;font-weight:800;margin-bottom:.35rem">Who's studying? 👤</h2>
+    <p style="color:var(--mu);font-size:.83rem;margin-bottom:1.3rem">Select your profile or create a new one</p>
+    <div class="profiles-grid" id="profilesGrid"><div class="profile-slot"><button class="ps-delete" onclick="event.stopPropagation();EE.deleteProfileAt(0)">✕</button>
+        <div class="ps-avatar">🦁</div>
+        <div class="ps-name">Olaoluwa</div>
+        <div class="ps-stats">4 sessions · 0% avg</div></div></div>
+    <button class="btn-sec" onclick="EE.showCreateProfile()" style="width: 100%; display: block;" id="addProfileBtn">+ New Profile</button>
+  </div>
+</div>
+
+<!-- CREATE PROFILE -->
+<div id="createProfile" class="screen">
+  <div class="cp-card" style="margin:auto;">
+    <h2 style="font-size:1.3rem;font-weight:800;margin-bottom:.3rem">Create Profile ✨</h2>
+    <p style="color:var(--mu);font-size:.83rem;margin-bottom:1.3rem">Set up your personal space</p>
+    <div class="form-gap">
+      <div>
+        <label class="input-label">YOUR NAME</label>
+        <input id="cpName" type="text" placeholder="Enter your name" maxlength="20">
+      </div>
+      <div>
+        <label class="input-label">PICK AN AVATAR</label>
+        <div class="avatar-grid" id="cpAvatarGrid"></div>
+      </div>
+      <div>
+        <label class="input-label">SET A 4-DIGIT PIN</label>
+        <div class="pin-inputs">
+          <input class="pin-input" id="cp0" type="password" maxlength="1" inputmode="numeric" oninput="EE.cpPinInput(0)">
+          <input class="pin-input" id="cp1" type="password" maxlength="1" inputmode="numeric" oninput="EE.cpPinInput(1)">
+          <input class="pin-input" id="cp2" type="password" maxlength="1" inputmode="numeric" oninput="EE.cpPinInput(2)">
+          <input class="pin-input" id="cp3" type="password" maxlength="1" inputmode="numeric" oninput="EE.cpPinInput(3)">
+        </div>
+      </div>
+      <div>
+        <label class="input-label">SECURITY QUESTION (for PIN recovery)</label>
+        <select id="cpSecQ">
+          <option value="">-- Choose a question --</option>
+          <option>What is your mother's maiden name?</option>
+          <option>What was the name of your first school?</option>
+          <option>What is your favourite food?</option>
+          <option>What is the name of your best friend?</option>
+          <option>What city were you born in?</option>
+          <option>What is your favourite book?</option>
+          <option>What was your childhood nickname?</option>
+        </select>
+      </div>
+      <div>
+        <label class="input-label">YOUR ANSWER</label>
+        <input id="cpSecA" type="text" placeholder="Your answer (case-insensitive)">
+      </div>
+    </div>
+    <div id="cpMsg" class="msg-box" style="margin-top:.8rem"></div>
+    <div style="display:flex;gap:.65rem;margin-top:1rem">
+      <button class="btn-sec" onclick="EE.goToProfilesScreen()" style="flex:1">← Back</button>
+      <button class="btn-main" onclick="EE.createProfile()" style="flex:2">Create →</button>
+    </div>
+  </div>
+</div>
+
+<!-- PIN LOGIN -->
+<div id="pinLogin" class="screen">
+  <div class="pin-card" style="margin:auto;">
+    <div class="pin-avatar-big" id="pinAvatar">🦁</div>
+    <h2 id="pinName" style="font-size:1.2rem;font-weight:800;margin-bottom:.28rem">Hey, Olaoluwa!</h2>
+    <p style="color:var(--mu);font-size:.83rem;margin-bottom:1.3rem">Enter your 4-digit PIN</p>
+    <div class="pin-dots">
+      <div class="pin-dot filled" id="pd0"></div><div class="pin-dot filled" id="pd1"></div>
+      <div class="pin-dot filled" id="pd2"></div><div class="pin-dot filled" id="pd3"></div>
+    </div>
+    <div class="pin-numpad" id="pinNumpad">
+      <button class="pin-key" onclick="EE.pinKey('1')">1</button>
+      <button class="pin-key" onclick="EE.pinKey('2')">2</button>
+      <button class="pin-key" onclick="EE.pinKey('3')">3</button>
+      <button class="pin-key" onclick="EE.pinKey('4')">4</button>
+      <button class="pin-key" onclick="EE.pinKey('5')">5</button>
+      <button class="pin-key" onclick="EE.pinKey('6')">6</button>
+      <button class="pin-key" onclick="EE.pinKey('7')">7</button>
+      <button class="pin-key" onclick="EE.pinKey('8')">8</button>
+      <button class="pin-key" onclick="EE.pinKey('9')">9</button>
+      <button class="pin-key empty"></button>
+      <button class="pin-key" onclick="EE.pinKey('0')">0</button>
+      <button class="pin-key" onclick="EE.pinDel()">⌫</button>
+    </div>
+    <div id="pinMsg" class="msg-box error" style="margin-top: 0.7rem; text-align: center; display: none;">Incorrect PIN. Attempt 2/2.</div>
+    <button class="forgot-link" id="forgotPinBtn" onclick="EE.showForgotPin()">Forgot PIN?</button>
+    <button class="btn-sec" onclick="EE.goToProfilesScreen()" style="width:100%;margin-top:.8rem">← Switch Profile</button>
+  </div>
+</div>
+
+<!-- FORGOT PIN -->
+<div id="forgotPin" class="screen">
+  <div class="forgot-card" style="margin:auto;">
+    <h2 style="font-size:1.3rem;font-weight:800;margin-bottom:.3rem">🔓 Reset PIN</h2>
+    <p style="color:var(--mu);font-size:.83rem;margin-bottom:1.3rem">Answer your security question to reset your PIN</p>
+    <div class="form-gap">
+      <div>
+        <label class="input-label">YOUR SECURITY QUESTION</label>
+        <div id="fpQuestion" style="background:var(--sur2);border:1px solid var(--bor);border-radius:8px;padding:.75rem 1rem;font-size:.88rem;color:var(--mu)">—</div>
+      </div>
+      <div>
+        <label class="input-label">YOUR ANSWER</label>
+        <input id="fpAnswer" type="text" placeholder="Enter your answer">
+      </div>
+      <div>
+        <label class="input-label">NEW PIN</label>
+        <div class="pin-inputs">
+          <input class="pin-input" id="np0" type="password" maxlength="1" inputmode="numeric" oninput="EE.npInput(0)">
+          <input class="pin-input" id="np1" type="password" maxlength="1" inputmode="numeric" oninput="EE.npInput(1)">
+          <input class="pin-input" id="np2" type="password" maxlength="1" inputmode="numeric" oninput="EE.npInput(2)">
+          <input class="pin-input" id="np3" type="password" maxlength="1" inputmode="numeric" oninput="EE.npInput(3)">
+        </div>
+      </div>
+    </div>
+    <div id="fpMsg" class="msg-box" style="margin-top:.7rem"></div>
+    <div style="display:flex;gap:.65rem;margin-top:1rem">
+      <button class="btn-sec" onclick="EE.show('pinLogin')" style="flex:1">← Back</button>
+      <button class="btn-main" onclick="EE.resetPin()" style="flex:2">Reset PIN →</button>
+    </div>
+  </div>
+</div>
+
+<!-- WELCOME -->
+<div id="welcome" class="screen">
+  <div class="welcome-card" style="margin:auto;padding:2rem;">
+    <div class="welcome-emoji">🎉</div>
+    <h1>Welcome to <span>ExamEdge!</span></h1>
+    <p style="color:var(--mu);margin-bottom:1.8rem;line-height:1.7;font-size:.9rem">Your academic excellence companion. Practice, analyse, grow.</p>
+    <div class="welcome-btns">
+      <button class="btn-main" onclick="EE.showGuide()">📘 View Guide</button>
+      <button class="btn-sec" onclick="EE.toDashboard()">Skip to Dashboard →</button>
+    </div>
+  </div>
+</div>
+
+<!-- GUIDE -->
+<div id="guide" class="screen">
+  <div class="guide-inner">
+    <div class="guide-header">
+      <div class="logo-badge">HOW IT WORKS</div>
+      <h2 style="font-size:1.7rem;font-weight:800;margin-top:.5rem">ExamEdge Guide</h2>
+    </div>
+    <div class="guide-step"><div class="step-num">1</div><div class="step-body"><h3>Multi-Profile Login</h3><p>Up to 4 profiles per device, each protected by a 4-digit PIN. If you forget your PIN, use the security question you set during registration to reset it. After 2 wrong attempts, a "Forgot PIN?" link appears.</p></div></div>
+    <div class="guide-step"><div class="step-num">2</div><div class="step-body"><h3>Configure Your Exam</h3><p>When starting, choose default (all 5 subjects, 50 questions each, 90 minutes) or configure: select subjects, set questions per subject (1–80), set your own time limit, and choose random or subject-by-subject arrangement.</p></div></div>
+    <div class="guide-step"><div class="step-num">3</div><div class="step-body"><h3>Drag to Reorder Subjects</h3><p>In configuration mode, drag the ⠿ handle beside each subject to reorder them. This sets the order for sequential (subject-by-subject) exams.</p></div></div>
+    <div class="guide-step"><div class="step-num">4</div><div class="step-body"><h3>Navigate During Exam</h3><p>Use the Navigate dropdown to jump to any subject or question. Use the scrollable Question Grid (⬚) to see and jump between all questions — it's colour-coded: gold = answered, red = flagged, grey = unanswered.</p></div></div>
+    <div class="guide-step"><div class="step-num">5</div><div class="step-body"><h3>Pause &amp; Flag</h3><p>Tap the timer to pause anytime. Flag uncertain questions and review them via the Flag Panel (🚩) before submitting. On submission, a warning appears if you have skipped questions.</p></div></div>
+    <div class="guide-step"><div class="step-num">6</div><div class="step-body"><h3>Results &amp; Analysis</h3><p>After each exam, 3 quick action buttons appear at the top — New Session, Configure, or Dashboard — so you don't need to scroll. Below is your full analysis: score ring, stats, subject breakdown, and filterable question review with explanations.</p></div></div>
+    <div class="guide-step"><div class="step-num">7</div><div class="step-body"><h3>Result Card</h3><p>After each exam, tap "📸 Result Card" in the action bar to see a beautiful shareable result card. Screenshot it and share your achievement with friends!</p></div></div>
+    <div class="guide-step"><div class="step-num">8</div><div class="step-body"><h3>Badges &amp; Achievements</h3><p>Earn badges for milestones like first exam, perfect score, 7-day streak, 10 sessions, and more. A popup celebrates each new badge. View all badges in the Badges tab on your dashboard.</p></div></div>
+    <div class="guide-step"><div class="step-num">9</div><div class="step-body"><h3>Dashboard Analytics</h3><p>Track session history, best scores leaderboard, weak areas per subject, and your badge collection — all on your personal dashboard.</p></div></div>
+    <div class="guide-step"><div class="step-num">10</div><div class="step-body"><h3>Share the App</h3><p>Use the 🔗 Share button on the dashboard to copy the full app code, then paste it into GitHub Pages or Netlify Drop to get a permanent shareable link.</p></div></div>
+    <div class="author-card">
+      <div style="font-size:2rem;margin-bottom:.65rem">✍️</div>
+      <h3 style="font-size:1.05rem;font-weight:800;margin-bottom:.25rem">Author Note</h3>
+      <div class="author-name">Oladeji Olaoluwa</div>
+      <p style="color:var(--mu);font-size:.84rem;line-height:1.7;margin-bottom:.8rem">This application was created by <strong style="color:var(--tx)">Oladeji Olaoluwa</strong> to empower Nigerian secondary school students to achieve genuine academic excellence — not just pass exams, but truly master their subjects. Study smart, stay consistent, and own your future. 🚀</p>
+      <div class="contact-box">📞 Enquiries &amp; Support: <strong style="color:var(--acc)">+2348148721219</strong></div>
+      <button class="btn-main" onclick="EE.toDashboard()" style="margin:.9rem auto 0">Continue to Dashboard →</button>
+    </div>
+  </div>
+</div>
+
+<!-- DASHBOARD -->
+<div id="dashboard" class="screen active">
+  <nav class="dash-nav">
+    <span class="dash-logo">ExamEdge</span>
+    <div class="dash-nav-right">
+      <button class="btn-sm ghost" onclick="EE.showShare()">🔗</button>
+      <button class="btn-sm ghost" onclick="EE.showGuide()">📘 Guide</button>
+      <button class="btn-sm ghost" onclick="EE.showProfilePage()">👤</button>
+      <div class="nav-avatar" id="navAvatar" onclick="EE.showProfilePage()">🦁</div>
+    </div>
+  </nav>
+  <div class="dash-body">
+    <div class="dash-greeting" id="dashGreeting">Hey, Olaoluwa! 👋</div>
+    <div class="dash-quote" id="dashQuote">The expert in anything was once a beginner.</div>
+    <div class="quick-stats">
+      <div class="qs-card"><div class="qs-val" id="dSessions">4</div><div class="qs-lab">SESSIONS</div></div>
+      <div class="qs-card"><div class="qs-val" id="dAvg">0%</div><div class="qs-lab">AVG SCORE</div></div>
+      <div class="qs-card"><div class="qs-val" id="dBest">0%</div><div class="qs-lab">BEST SCORE</div></div>
+    </div>
+    <div class="start-card">
+      <div class="start-card-info">
+        <h3>Ready to excel? 🔥</h3>
+        <p>Customisable academic practice across 5 subjects</p>
+      </div>
+      <div class="start-card-btns">
+        <button class="btn-sec" onclick="EE.showConfig()">⚙️ Configure</button>
+        <button class="btn-main" onclick="EE.startSession(null)">Start →</button>
+      </div>
+    </div>
+    <div class="dash-tabs">
+      <button class="dash-tab-btn" data-tab="history" onclick="EE.showDashTab('history')">📋 History</button>
+      <button class="dash-tab-btn" data-tab="leaderboard" onclick="EE.showDashTab('leaderboard')">🏆 Best</button>
+      <button class="dash-tab-btn" data-tab="weakareas" onclick="EE.showDashTab('weakareas')">📉 Weak Areas</button>
+      <button class="dash-tab-btn active" data-tab="badges" onclick="EE.showDashTab('badges')">🎖️ Badges</button>
+    </div>
+    <div id="tab-history" class="dash-tab"><div id="historyCards">
+      <div class="hist-card">
+        <div class="hc-row">
+          <span class="hc-date">📅 03 May 2026 · ⏱ 0m 16s</span>
+          <span class="hc-score" style="color:#ef4444">0/250 (0%)</span>
+        </div>
+        <div class="hc-bars">
+          <div class="hcb">
+            <div class="hcb-lbl" style="color:#f59e0b">MAT</div>
+            <div class="hcb-bar"><div style="width:0%;background:#f59e0b;height:100%;border-radius:999px"></div></div>
+            <div class="hcb-val">0%</div>
+          </div>
+          <div class="hcb">
+            <div class="hcb-lbl" style="color:#3b82f6">ENG</div>
+            <div class="hcb-bar"><div style="width:0%;background:#3b82f6;height:100%;border-radius:999px"></div></div>
+            <div class="hcb-val">0%</div>
+          </div>
+          <div class="hcb">
+            <div class="hcb-lbl" style="color:#22c55e">BIO</div>
+            <div class="hcb-bar"><div style="width:0%;background:#22c55e;height:100%;border-radius:999px"></div></div>
+            <div class="hcb-val">0%</div>
+          </div>
+          <div class="hcb">
+            <div class="hcb-lbl" style="color:#a78bfa">PHY</div>
+            <div class="hcb-bar"><div style="width:0%;background:#a78bfa;height:100%;border-radius:999px"></div></div>
+            <div class="hcb-val">0%</div>
+          </div>
+          <div class="hcb">
+            <div class="hcb-lbl" style="color:#f43f5e">CHE</div>
+            <div class="hcb-bar"><div style="width:0%;background:#f43f5e;height:100%;border-radius:999px"></div></div>
+            <div class="hcb-val">0%</div>
+          </div>
+        </div>
+      </div>
+      <div class="hist-card">
+        <div class="hc-row">
+          <span class="hc-date">📅 02 May 2026 · ⏱ 0m 6s</span>
+          <span class="hc-score" style="color:#ef4444">0/250 (0%)</span>
+        </div>
+        <div class="hc-bars">
+          <div class="hcb">
+            <div class="hcb-lbl" style="color:#f59e0b">MAT</div>
+            <div class="hcb-bar"><div style="width:0%;background:#f59e0b;height:100%;border-radius:999px"></div></div>
+            <div class="hcb-val">0%</div>
+          </div>
+          <div class="hcb">
+            <div class="hcb-lbl" style="color:#3b82f6">ENG</div>
+            <div class="hcb-bar"><div style="width:0%;background:#3b82f6;height:100%;border-radius:999px"></div></div>
+            <div class="hcb-val">0%</div>
+          </div>
+          <div class="hcb">
+            <div class="hcb-lbl" style="color:#22c55e">BIO</div>
+            <div class="hcb-bar"><div style="width:0%;background:#22c55e;height:100%;border-radius:999px"></div></div>
+            <div class="hcb-val">0%</div>
+          </div>
+          <div class="hcb">
+            <div class="hcb-lbl" style="color:#a78bfa">PHY</div>
+            <div class="hcb-bar"><div style="width:0%;background:#a78bfa;height:100%;border-radius:999px"></div></div>
+            <div class="hcb-val">0%</div>
+          </div>
+          <div class="hcb">
+            <div class="hcb-lbl" style="color:#f43f5e">CHE</div>
+            <div class="hcb-bar"><div style="width:0%;background:#f43f5e;height:100%;border-radius:999px"></div></div>
+            <div class="hcb-val">0%</div>
+          </div>
+        </div>
+      </div>
+      <div class="hist-card">
+        <div class="hc-row">
+          <span class="hc-date">📅 02 May 2026 · ⏱ 0m 5s</span>
+          <span class="hc-score" style="color:#ef4444">0/250 (0%)</span>
+        </div>
+        <div class="hc-bars">
+          <div class="hcb">
+            <div class="hcb-lbl" style="color:#f59e0b">MAT</div>
+            <div class="hcb-bar"><div style="width:0%;background:#f59e0b;height:100%;border-radius:999px"></div></div>
+            <div class="hcb-val">0%</div>
+          </div>
+          <div class="hcb">
+            <div class="hcb-lbl" style="color:#3b82f6">ENG</div>
+            <div class="hcb-bar"><div style="width:0%;background:#3b82f6;height:100%;border-radius:999px"></div></div>
+            <div class="hcb-val">0%</div>
+          </div>
+          <div class="hcb">
+            <div class="hcb-lbl" style="color:#22c55e">BIO</div>
+            <div class="hcb-bar"><div style="width:0%;background:#22c55e;height:100%;border-radius:999px"></div></div>
+            <div class="hcb-val">0%</div>
+          </div>
+          <div class="hcb">
+            <div class="hcb-lbl" style="color:#a78bfa">PHY</div>
+            <div class="hcb-bar"><div style="width:0%;background:#a78bfa;height:100%;border-radius:999px"></div></div>
+            <div class="hcb-val">0%</div>
+          </div>
+          <div class="hcb">
+            <div class="hcb-lbl" style="color:#f43f5e">CHE</div>
+            <div class="hcb-bar"><div style="width:0%;background:#f43f5e;height:100%;border-radius:999px"></div></div>
+            <div class="hcb-val">0%</div>
+          </div>
+        </div>
+      </div>
+      <div class="hist-card">
+        <div class="hc-row">
+          <span class="hc-date">📅 02 May 2026 · ⏱ 1m 34s</span>
+          <span class="hc-score" style="color:#ef4444">0/250 (0%)</span>
+        </div>
+        <div class="hc-bars">
+          <div class="hcb">
+            <div class="hcb-lbl" style="color:#f59e0b">MAT</div>
+            <div class="hcb-bar"><div style="width:0%;background:#f59e0b;height:100%;border-radius:999px"></div></div>
+            <div class="hcb-val">0%</div>
+          </div>
+          <div class="hcb">
+            <div class="hcb-lbl" style="color:#3b82f6">ENG</div>
+            <div class="hcb-bar"><div style="width:0%;background:#3b82f6;height:100%;border-radius:999px"></div></div>
+            <div class="hcb-val">0%</div>
+          </div>
+          <div class="hcb">
+            <div class="hcb-lbl" style="color:#22c55e">BIO</div>
+            <div class="hcb-bar"><div style="width:0%;background:#22c55e;height:100%;border-radius:999px"></div></div>
+            <div class="hcb-val">0%</div>
+          </div>
+          <div class="hcb">
+            <div class="hcb-lbl" style="color:#a78bfa">PHY</div>
+            <div class="hcb-bar"><div style="width:0%;background:#a78bfa;height:100%;border-radius:999px"></div></div>
+            <div class="hcb-val">0%</div>
+          </div>
+          <div class="hcb">
+            <div class="hcb-lbl" style="color:#f43f5e">CHE</div>
+            <div class="hcb-bar"><div style="width:0%;background:#f43f5e;height:100%;border-radius:999px"></div></div>
+            <div class="hcb-val">0%</div>
+          </div>
+        </div>
+      </div></div></div>
+    <div id="tab-leaderboard" class="dash-tab"><div id="lbList"><div class="lb-row lb-top">
+        <span class="lb-rank">🥇</span>
+        <div class="lb-info">
+          <div style="font-weight:700;font-size:.86rem">0/250 correct</div>
+          <div class="lb-date">02 May 2026 · 1m 34s</div>
+        </div>
+        <span class="lb-score">0%</span>
+      </div><div class="lb-row lb-top">
+        <span class="lb-rank">🥈</span>
+        <div class="lb-info">
+          <div style="font-weight:700;font-size:.86rem">0/250 correct</div>
+          <div class="lb-date">02 May 2026 · 0m 5s</div>
+        </div>
+        <span class="lb-score">0%</span>
+      </div><div class="lb-row lb-top">
+        <span class="lb-rank">🥉</span>
+        <div class="lb-info">
+          <div style="font-weight:700;font-size:.86rem">0/250 correct</div>
+          <div class="lb-date">02 May 2026 · 0m 6s</div>
+        </div>
+        <span class="lb-score">0%</span>
+      </div><div class="lb-row ">
+        <span class="lb-rank">#4</span>
+        <div class="lb-info">
+          <div style="font-weight:700;font-size:.86rem">0/250 correct</div>
+          <div class="lb-date">03 May 2026 · 0m 16s</div>
+        </div>
+        <span class="lb-score">0%</span>
+      </div></div></div>
+    <div id="tab-weakareas" class="dash-tab"><div id="weakAreasList"><div style="font-size:.76rem;color:var(--mu);margin-bottom:.7rem">Based on 4 sessions:</div>
+      <div class="hist-card" style="margin-bottom:.55rem">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:.45rem">
+          <span class="subj-tag s-math">MATHEMATICS</span>
+          <span style="font-weight:800;color:#ef4444">0%</span>
+        </div>
+        <div class="hcb-bar" style="height:5px"><div style="width:0%;background:#f59e0b;height:100%;border-radius:999px"></div></div>
+        <div style="font-size:.7rem;color:var(--mu);margin-top:.28rem">⚠️ Urgent attention needed</div>
+      </div>
+      <div class="hist-card" style="margin-bottom:.55rem">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:.45rem">
+          <span class="subj-tag s-eng">ENGLISH</span>
+          <span style="font-weight:800;color:#ef4444">0%</span>
+        </div>
+        <div class="hcb-bar" style="height:5px"><div style="width:0%;background:#3b82f6;height:100%;border-radius:999px"></div></div>
+        <div style="font-size:.7rem;color:var(--mu);margin-top:.28rem">⚠️ Urgent attention needed</div>
+      </div>
+      <div class="hist-card" style="margin-bottom:.55rem">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:.45rem">
+          <span class="subj-tag s-bio">BIOLOGY</span>
+          <span style="font-weight:800;color:#ef4444">0%</span>
+        </div>
+        <div class="hcb-bar" style="height:5px"><div style="width:0%;background:#22c55e;height:100%;border-radius:999px"></div></div>
+        <div style="font-size:.7rem;color:var(--mu);margin-top:.28rem">⚠️ Urgent attention needed</div>
+      </div>
+      <div class="hist-card" style="margin-bottom:.55rem">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:.45rem">
+          <span class="subj-tag s-phy">PHYSICS</span>
+          <span style="font-weight:800;color:#ef4444">0%</span>
+        </div>
+        <div class="hcb-bar" style="height:5px"><div style="width:0%;background:#a78bfa;height:100%;border-radius:999px"></div></div>
+        <div style="font-size:.7rem;color:var(--mu);margin-top:.28rem">⚠️ Urgent attention needed</div>
+      </div>
+      <div class="hist-card" style="margin-bottom:.55rem">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:.45rem">
+          <span class="subj-tag s-chem">CHEMISTRY</span>
+          <span style="font-weight:800;color:#ef4444">0%</span>
+        </div>
+        <div class="hcb-bar" style="height:5px"><div style="width:0%;background:#f43f5e;height:100%;border-radius:999px"></div></div>
+        <div style="font-size:.7rem;color:var(--mu);margin-top:.28rem">⚠️ Urgent attention needed</div>
+      </div></div></div>
+    <div id="tab-badges" class="dash-tab active"><div id="badgesGrid" class="badges-grid"><div class="badge-card earned">
+        <div class="badge-earned-mark">✓</div>
+        <span class="badge-icon">🎯</span>
+        <div class="badge-name">First Step</div>
+        <div class="badge-desc">Complete your first exam session</div>
+      </div><div class="badge-card locked">
+        
+        <span class="badge-icon">📚</span>
+        <div class="badge-name">Getting Serious</div>
+        <div class="badge-desc">Complete 5 exam sessions</div>
+      </div><div class="badge-card locked">
+        
+        <span class="badge-icon">🔟</span>
+        <div class="badge-name">Double Digits</div>
+        <div class="badge-desc">Complete 10 exam sessions</div>
+      </div><div class="badge-card locked">
+        
+        <span class="badge-icon">🏃</span>
+        <div class="badge-name">Marathon Learner</div>
+        <div class="badge-desc">Complete 25 exam sessions</div>
+      </div><div class="badge-card locked">
+        
+        <span class="badge-icon">⭐</span>
+        <div class="badge-name">Solid Performance</div>
+        <div class="badge-desc">Score 70% or above in any session</div>
+      </div><div class="badge-card locked">
+        
+        <span class="badge-icon">🌟</span>
+        <div class="badge-name">Excellence</div>
+        <div class="badge-desc">Score 90% or above in any session</div>
+      </div><div class="badge-card locked">
+        
+        <span class="badge-icon">💯</span>
+        <div class="badge-name">Perfect Score</div>
+        <div class="badge-desc">Achieve 100% in any exam session</div>
+      </div><div class="badge-card locked">
+        
+        <span class="badge-icon">🔥</span>
+        <div class="badge-name">On Fire</div>
+        <div class="badge-desc">Study 3 days in a row</div>
+      </div><div class="badge-card locked">
+        
+        <span class="badge-icon">🌙</span>
+        <div class="badge-name">Week Warrior</div>
+        <div class="badge-desc">Study 7 consecutive days</div>
+      </div><div class="badge-card locked">
+        
+        <span class="badge-icon">🚀</span>
+        <div class="badge-name">Unstoppable</div>
+        <div class="badge-desc">Score 90%+ five times in a row</div>
+      </div><div class="badge-card locked">
+        
+        <span class="badge-icon">⚡</span>
+        <div class="badge-name">Speed Ace</div>
+        <div class="badge-desc">Finish an exam in under 30 mins with 80%+</div>
+      </div><div class="badge-card locked">
+        
+        <span class="badge-icon">🎖️</span>
+        <div class="badge-name">Subject Master</div>
+        <div class="badge-desc">Score 100% in any single subject</div>
+      </div><div class="badge-card locked">
+        
+        <span class="badge-icon">💪</span>
+        <div class="badge-name">The Comeback</div>
+        <div class="badge-desc">Improve your score by 20+ points in a row</div>
+      </div><div class="badge-card locked">
+        
+        <span class="badge-icon">📅</span>
+        <div class="badge-name">Consistent Grinder</div>
+        <div class="badge-desc">Complete at least one session every day for 5 days</div>
+      </div></div></div>
+  </div>
+</div>
+
+<!-- QUIZ -->
+<div id="quiz" class="screen">
+  <div class="quiz-header">
+    <div class="timer-box" id="timerBox" onclick="EE.togglePause()" title="Pause/Resume">
+      <div class="timer-dot"></div><span id="timerDisp">90:00</span>
+    </div>
+    <div class="nav-dd-wrap" id="navDDWrap">
+      <button class="nav-dd-btn" id="navDDBtn" onclick="EE.toggleNavDD()">Navigate ▼</button>
+      <div class="nav-dd-menu" id="navDDMenu" style="display:none"></div>
+    </div>
+    <div class="hdr-right">
+      <div class="prog-wrap"><div id="qProgBar" style="width:0%"></div></div>
+      <span style="font-family:'JetBrains Mono',monospace;font-size:.7rem;color:var(--mu)" id="progText">1/250</span>
+      <button class="hdr-btn" onclick="EE.togglePalette()">⬚</button>
+      <button class="hdr-btn" onclick="EE.toggleCalc()">🧮</button>
+      <button class="hdr-btn" onclick="EE.toggleFlagPanel()">🚩<span id="flagCount">0</span></button>
+    </div>
+  </div>
+  <div class="quiz-body">
+    <div class="question-card">
+      <div class="q-meta">
+        <span style="font-family:'JetBrains Mono',monospace;font-size:.72rem;color:var(--mu)" id="qNum">Q1</span>
+        <span class="q-subj" id="qSubjBadge"></span>
+        <button class="flag-btn" id="flagBtn" onclick="EE.toggleFlag()">🚩 Flag</button>
+      </div>
+      <div class="q-text" id="qText"></div>
+      <div class="options" id="optsContainer"></div>
+    </div>
+  </div>
+  <div class="nav-row">
+    <button class="btn-nav" id="prevBtn" onclick="EE.navigate(-1)">← Prev</button>
+    <button class="btn-danger" onclick="EE.showEndModal()">End Exam</button>
+    <button class="btn-nav" id="nextBtn" onclick="EE.navigate(1)">Next →</button>
+  </div>
+</div>
+
+<!-- PAUSE -->
+<div id="pauseOverlay">
+  <div style="font-size:3rem">⏸</div>
+  <h2 style="font-size:1.8rem;font-weight:800;color:var(--acc)">Paused</h2>
+  <p style="color:var(--mu)">Take a breath. Ready when you are.</p>
+  <button class="btn-main" onclick="EE.togglePause()">Resume →</button>
+</div>
+
+<!-- CALCULATOR -->
+<div id="calcFloat">
+  <div class="calc-title"><span>CALCULATOR</span><button onclick="EE.toggleCalc()">✕</button></div>
+  <div id="calcDisp">0</div>
+  <div class="calc-grid">
+    <button class="cbtn cl" onclick="EE.cClear()">C</button><button class="cbtn cl" onclick="EE.cDel()">⌫</button>
+    <button class="cbtn op" onclick="EE.cOp('%')">%</button><button class="cbtn op" onclick="EE.cOp('/')">÷</button>
+    <button class="cbtn" onclick="EE.cNum('7')">7</button><button class="cbtn" onclick="EE.cNum('8')">8</button>
+    <button class="cbtn" onclick="EE.cNum('9')">9</button><button class="cbtn op" onclick="EE.cOp('*')">×</button>
+    <button class="cbtn" onclick="EE.cNum('4')">4</button><button class="cbtn" onclick="EE.cNum('5')">5</button>
+    <button class="cbtn" onclick="EE.cNum('6')">6</button><button class="cbtn op" onclick="EE.cOp('-')">−</button>
+    <button class="cbtn" onclick="EE.cNum('1')">1</button><button class="cbtn" onclick="EE.cNum('2')">2</button>
+    <button class="cbtn" onclick="EE.cNum('3')">3</button><button class="cbtn op" onclick="EE.cOp('+')">+</button>
+    <button class="cbtn" onclick="EE.cNum('0')" style="grid-column:span 2">0</button>
+    <button class="cbtn" onclick="EE.cDot()">.</button><button class="cbtn eq" onclick="EE.cEq()">=</button>
+  </div>
+</div>
+
+<!-- FLAG PANEL -->
+<div id="flagPanel">
+  <div class="fp-header">🚩 FLAGGED <button onclick="EE.toggleFlagPanel()">✕</button></div>
+  <div id="flagList"></div>
+</div>
+
+<!-- PALETTE -->
+<div id="palettePanel">
+  <div class="pal-header">QUESTION GRID <button onclick="EE.togglePalette()">✕</button></div>
+  <div id="palette"></div>
+  <div class="pal-legend">
+    <div class="pl-item"><div class="pl-dot" style="background:rgba(240,192,64,.4)"></div>Answered</div>
+    <div class="pl-item"><div class="pl-dot" style="background:rgba(239,68,68,.3)"></div>Flagged</div>
+    <div class="pl-item"><div class="pl-dot" style="background:var(--bor)"></div>Unanswered</div>
+  </div>
+</div>
+
+<!-- MODALS -->
+<div class="modal-ov" id="endModal">
+  <div class="modal-box">
+    <div style="font-size:1.8rem;margin-bottom:.35rem">📋</div>
+    <h2>Submit Exam?</h2><p>Ready to see your results?</p>
+    <div class="modal-btns">
+      <button class="modal-cancel" onclick="EE.hideModals()">Continue</button>
+      <button class="btn-danger" onclick="EE.finishExam()">Submit Now</button>
+    </div>
+  </div>
+</div>
+<div class="modal-ov" id="skipModal">
+  <div class="modal-box">
+    <div style="font-size:1.8rem;margin-bottom:.28rem">⚠️</div>
+    <h2>Skipped Questions</h2>
+    <div class="skip-num" id="skipNum">0</div>
+    <p>questions are unanswered. Review them?</p>
+    <div class="modal-btns">
+      <button class="modal-cancel" onclick="EE.reviewSkipped()">Review Skipped</button>
+      <button class="btn-danger" onclick="EE.finishExam()">Submit Anyway</button>
+    </div>
+  </div>
+</div>
+
+<!-- CONFIG MODAL -->
+<div class="modal-ov" id="configModal">
+  <div class="cfg-modal">
+    <h2 style="font-size:1.2rem;font-weight:800;margin-bottom:.25rem">⚙️ Configure Exam</h2>
+    <p style="color:var(--mu);font-size:.8rem;margin-bottom:1.2rem">Drag ⠿ to reorder subjects</p>
+    <div class="cfg-section">
+      <h3>⏱ TIME LIMIT</h3>
+      <div class="cfg-time-row">
+        <input type="number" id="cfgTime" value="90" min="5" max="300" style="max-width:85px;text-align:center">
+        <span class="cfg-time-unit">minutes</span>
+      </div>
+    </div>
+    <div class="cfg-section">
+      <h3>🔀 ARRANGEMENT</h3>
+      <div class="arrangement-opts">
+        <div class="arr-opt selected" id="arrRandom" onclick="EE.setArr('random')">🎲 Random</div>
+        <div class="arr-opt" id="arrSeq" onclick="EE.setArr('sequential')">📚 By Subject</div>
+      </div>
+    </div>
+    <div class="cfg-section">
+      <h3>📚 SUBJECTS &amp; QUESTIONS</h3>
+      <div class="subj-toggles" id="subjToggles"></div>
+    </div>
+    <div class="cfg-summary" id="cfgSummary"></div>
+    <div style="display:flex;gap:.6rem;margin-top:1.1rem;flex-wrap:wrap;">
+      <button class="btn-sec" onclick="EE.hideModals()" style="flex:1">Cancel</button>
+      <button class="btn-sec" onclick="EE.resetConfig()" style="flex:1">↺ Reset</button>
+      <button class="btn-main" onclick="EE.startSession(EE.getConfig())" style="flex:2">Start →</button>
+    </div>
+  </div>
+</div>
+
+<!-- BADGE POPUP -->
+<div id="badgePopup">
+  <div class="bp-inner">
+    <span class="bp-icon" id="bpIcon">🏅</span>
+    <div class="bp-title">Achievement Unlocked!</div>
+    <div class="bp-name" id="bpName"></div>
+    <div class="bp-desc" id="bpDesc" style="color:var(--mu);font-size:.88rem;margin-top:.3rem"></div>
+    <button class="btn-main" onclick="EE.closeBadgePopup()" style="margin-top:1.5rem">Awesome! 🎉</button>
+  </div>
+</div>
+
+<!-- RESULT CARD MODAL -->
+<div id="resultCardModal">
+  <div class="rc-wrap">
+    <div id="resultCardInner"></div>
+    <div style="display:flex;gap:.6rem;margin-top:1rem;justify-content:center;flex-wrap:wrap;">
+      <button class="btn-sec" onclick="document.getElementById('resultCardModal').classList.remove('show')">Close</button>
+      <div style="background:rgba(240,192,64,.1);border:1px solid rgba(240,192,64,.3);border-radius:8px;padding:.7rem 1rem;font-size:.78rem;color:var(--acc);text-align:center;flex:1">📸 Take a screenshot to save this card!</div>
+    </div>
+  </div>
+</div>
+
+<!-- SHARE MODAL -->
+<div class="modal-ov show" id="shareModal">
+  <div class="share-modal">
+    <div style="text-align:center;margin-bottom:1.3rem">
+      <div style="font-size:2.2rem;margin-bottom:.4rem">🔗</div>
+      <h2 style="font-size:1.2rem;font-weight:800">Share ExamEdge</h2>
+      <p style="color:var(--mu);font-size:.8rem;margin-top:.3rem">Get a permanent link anyone can open</p>
+    </div>
+    <div class="share-step">
+      <div class="share-step-num">1</div>
+      <div class="share-step-body">
+        <h4>Copy the app code</h4>
+        <p>Tap the button below to copy the full app code to your clipboard.</p>
+        <button class="btn-sm primary" onclick="EE.copyCode()" style="margin-top:.45rem" id="copyCodeBtn">📋 Copy Full Code</button>
+        <div id="copyMsg" class="msg-box" style="margin-top:.4rem"></div>
+      </div>
+    </div>
+    <div class="share-step">
+      <div class="share-step-num">2</div>
+      <div class="share-step-body">
+        <h4>Open GitHub on your phone browser</h4>
+        <p>Go to: <span style="color:var(--acc);font-weight:700">github.com</span> → sign in → open your <strong>Examedge</strong> repository</p>
+      </div>
+    </div>
+    <div class="share-step">
+      <div class="share-step-num">3</div>
+      <div class="share-step-body">
+        <h4>Edit index.html</h4>
+        <p>Click <strong>index.html</strong> → tap the ✏️ pencil icon → select all text → paste your copied code → tap <strong>Commit changes</strong></p>
+      </div>
+    </div>
+    <div class="share-step">
+      <div class="share-step-num">4</div>
+      <div class="share-step-body">
+        <h4>Your link updates automatically!</h4>
+        <p>Wait ~2 minutes then share:</p>
+        <div class="share-link-box">https://hollow-mornach.github.io/Examedge</div>
+      </div>
+    </div>
+    <button class="btn-sec" onclick="EE.hideModals()" style="width:100%;margin-top:.4rem">Close</button>
+  </div>
+</div>
+
+<!-- RESULTS -->
+<div id="results" class="screen">
+  <div class="res-action-bar">
+    <button class="btn-main" onclick="EE.startSession(null)">🔁 New Session</button>
+    <button class="btn-sec" onclick="EE.showConfig()">⚙️ Configure</button>
+    <button class="btn-sec" onclick="EE.showResultCard()">📸 Card</button>
+    <button class="btn-sec" onclick="EE.toDashboard()">📊 Dashboard</button>
+  </div>
+  <div class="res-inner">
+    <div class="res-header">
+      <div class="logo-badge">SESSION COMPLETE</div>
+      <h2 style="font-size:1.6rem;font-weight:800;margin-top:.35rem">Your Analysis</h2>
+    </div>
+    <div class="score-ring-wrap">
+      <div class="score-ring">
+        <svg width="120" height="120" viewBox="0 0 120 120">
+          <circle cx="60" cy="60" r="50" fill="none" stroke="#1e2130" stroke-width="9"></circle>
+          <circle id="scoreCircle" cx="60" cy="60" r="50" fill="none" stroke="#f0c040" stroke-width="9" stroke-dasharray="314.2" stroke-dashoffset="314.2" stroke-linecap="round" style="transition:stroke-dashoffset 1.2s ease"></circle>
+        </svg>
+        <div class="score-num" id="totalScoreNum">0<span>/250</span></div>
+      </div>
+    </div>
+    <div class="stats-grid" id="statsGrid"></div>
+    <div class="subj-breakdown" id="subjBreakdown"></div>
+    <div style="margin-top:1.1rem">
+      <div style="font-size:.8rem;font-weight:800;letter-spacing:.06em;margin-bottom:.65rem">QUESTION REVIEW</div>
+      <div class="filter-row">
+        <button class="filter-btn active" onclick="EE.filterRev('all',this)">All</button>
+        <button class="filter-btn" onclick="EE.filterRev('correct',this)">✓ Correct</button>
+        <button class="filter-btn" onclick="EE.filterRev('wrong',this)">✗ Wrong</button>
+        <button class="filter-btn" onclick="EE.filterRev('skipped',this)">— Skipped</button>
+        <button class="filter-btn" onclick="EE.filterRev('flagged',this)">🚩 Flagged</button>
+      </div>
+      <div id="reviewList"></div>
+    </div>
+    <div style="height:1.5rem"></div>
+  </div>
+</div>
+
+<!-- PROFILE PAGE -->
+<div id="profilePage" class="screen">
+  <div class="prof-inner">
+    <div style="display:flex;align-items:center;gap:.75rem;margin-bottom:1.2rem">
+      <button class="btn-sec" onclick="EE.toDashboard()" style="padding:.48rem .85rem">← Back</button>
+      <h2 style="font-size:1.3rem;font-weight:800">My Profile</h2>
+    </div>
+    <div class="prof-hero">
+      <div class="ph-av" id="phAvatar">🦁</div>
+      <div class="ph-name" id="phName">Name</div>
+      <div class="ph-join" id="phJoin">Joined —</div>
+      <div class="ph-stats">
+        <div class="phs-card"><div class="phs-val" id="phSessions">0</div><div class="phs-lab">SESSIONS</div></div>
+        <div class="phs-card"><div class="phs-val" id="phAvg">0%</div><div class="phs-lab">AVG</div></div>
+        <div class="phs-card"><div class="phs-val" id="phBest">0%</div><div class="phs-lab">BEST</div></div>
+      </div>
+    </div>
+    <div class="prof-section">
+      <h3>CHANGE AVATAR</h3>
+      <div class="av-grid" id="profAvatarGrid"></div>
+    </div>
+    <div class="prof-section">
+      <h3>CHANGE NAME</h3>
+      <div class="input-row">
+        <input id="newName" type="text" placeholder="New name" maxlength="20">
+        <button class="btn-sm primary" onclick="EE.saveName()">Save</button>
+      </div>
+    </div>
+    <div class="prof-section">
+      <h3>CHANGE PIN</h3>
+      <label class="input-label" style="margin-bottom:.25rem">Current PIN:</label>
+      <div class="pin-change-grid">
+        <input class="pin-change-input" id="pp0" type="password" maxlength="1" inputmode="numeric">
+        <input class="pin-change-input" id="pp1" type="password" maxlength="1" inputmode="numeric">
+        <input class="pin-change-input" id="pp2" type="password" maxlength="1" inputmode="numeric">
+        <input class="pin-change-input" id="pp3" type="password" maxlength="1" inputmode="numeric">
+      </div>
+      <label class="input-label" style="margin-bottom:.25rem">New PIN:</label>
+      <div class="pin-change-grid">
+        <input class="pin-change-input" id="pn0" type="password" maxlength="1" inputmode="numeric">
+        <input class="pin-change-input" id="pn1" type="password" maxlength="1" inputmode="numeric">
+        <input class="pin-change-input" id="pn2" type="password" maxlength="1" inputmode="numeric">
+        <input class="pin-change-input" id="pn3" type="password" maxlength="1" inputmode="numeric">
+      </div>
+      <button class="btn-sm primary" onclick="EE.changePin()" style="margin-top:.45rem">Update PIN</button>
+    </div>
+    <div class="prof-section">
+      <h3>DELETE PROFILE</h3>
+      <p style="font-size:.8rem;color:var(--mu);margin-bottom:.75rem">This permanently deletes your profile and all your data. This cannot be undone.</p>
+      <button class="btn-danger" onclick="EE.deleteProfile()" style="width:100%">🗑️ Delete My Profile</button>
+    </div>
+    <div id="profMsg" class="msg-box"></div>
+    <button class="switch-profile-btn" onclick="EE.goToProfilesScreen()">↔ Switch Profile</button>
+    <div style="height:1.5rem"></div>
+  </div>
+</div>
+
+</div><!-- #app -->
+<script>
+// ══════════════════════════════════════
+//  QUESTION BANK (80 per subject = 400)
+// ══════════════════════════════════════
+const QB={
+math:[
+{q:"If 2x+3=11, find x.",opts:["2","3","4","5"],ans:"4",exp:"2x=8, x=4."},
+{q:"Simple interest on ₦5,000 at 4% p.a. for 3 years:",opts:["₦400","₦500","₦600","₦700"],ans:"₦600",exp:"SI=PRT/100=₦600."},
+{q:"Find x if log₂x=5.",opts:["10","16","32","64"],ans:"32",exp:"x=2⁵=32."},
+{q:"Sum of interior angles of a hexagon:",opts:["540°","620°","720°","800°"],ans:"720°",exp:"(6-2)×180=720°."},
+{q:"Simplify (x²-9)/(x-3):",opts:["x+3","x-3","x²+3","3-x"],ans:"x+3",exp:"(x+3)(x-3)/(x-3)=x+3."},
+{q:"Mean of 4,7,8,9,x is 7. Find x.",opts:["5","6","7","8"],ans:"7",exp:"28+x=35, x=7."},
+{q:"If 3^(x+1)=27, find x.",opts:["1","2","3","4"],ans:"2",exp:"3³=27, x+1=3, x=2."},
+{q:"P(red) from 4 red + 6 blue balls:",opts:["2/5","3/5","1/2","1/4"],ans:"2/5",exp:"4/10=2/5."},
+{q:"Gradient of line 3y=6x+9:",opts:["2","3","6","9"],ans:"2",exp:"y=2x+3; gradient=2."},
+{q:"Factorise 6x²+11x+3:",opts:["(3x+1)(2x+3)","(6x+1)(x+3)","(2x+1)(3x+3)","(x+3)(6x+1)"],ans:"(3x+1)(2x+3)",exp:"Verify: 6x²+11x+3 ✓"},
+{q:"15% of 200:",opts:["25","30","35","40"],ans:"30",exp:"0.15×200=30."},
+{q:"Third angle in triangle with 50° and 70°:",opts:["50°","60°","70°","80°"],ans:"60°",exp:"180-50-70=60°."},
+{q:"LCM of 12 and 18:",opts:["6","24","36","72"],ans:"36",exp:"LCM=2²×3²=36."},
+{q:"Solve x²-5x+6=0:",opts:["x=2,3","x=1,6","x=-2,-3","x=1,5"],ans:"x=2,3",exp:"(x-2)(x-3)=0."},
+{q:"Speed of car covering 120km in 2 hrs:",opts:["40 km/h","50 km/h","60 km/h","80 km/h"],ans:"60 km/h",exp:"120/2=60 km/h."},
+{q:"2³×2²=?",opts:["10","16","32","64"],ans:"32",exp:"2^5=32."},
+{q:"0.375 as a fraction:",opts:["3/8","3/5","1/3","5/8"],ans:"3/8",exp:"375/1000=3/8."},
+{q:"Perimeter of rectangle 8cm×5cm:",opts:["13 cm","26 cm","40 cm","48 cm"],ans:"26 cm",exp:"2(8+5)=26 cm."},
+{q:"y∝x, y=12 when x=4. y when x=7:",opts:["18","21","24","28"],ans:"21",exp:"k=3; y=21."},
+{q:"⁵C₂=?",opts:["5","10","15","20"],ans:"10",exp:"5!/(2!3!)=10."},
+{q:"Evaluate 4²-3²:",opts:["1","7","9","16"],ans:"7",exp:"16-9=7."},
+{q:"If x/3=4, find x.",opts:["7","10","12","15"],ans:"12",exp:"x=12."},
+{q:"Area of circle radius 7cm (π=22/7):",opts:["22 cm²","44 cm²","154 cm²","308 cm²"],ans:"154 cm²",exp:"A=πr²=154 cm²."},
+{q:"20% of 350:",opts:["50","60","70","80"],ans:"70",exp:"0.20×350=70."},
+{q:"Simplify 2(3x-4)+5:",opts:["6x-3","6x+3","6x-8","6x+1"],ans:"6x-3",exp:"6x-8+5=6x-3."},
+{q:"HCF of 24 and 36:",opts:["6","9","12","18"],ans:"12",exp:"HCF=2²×3=12."},
+{q:"If 5x-2=18, find x.",opts:["2","3","4","5"],ans:"4",exp:"5x=20, x=4."},
+{q:"√144=?",opts:["11","12","13","14"],ans:"12",exp:"12²=144."},
+{q:"Profit % buying ₦200, selling ₦250:",opts:["20%","25%","30%","50%"],ans:"25%",exp:"50/200×100=25%."},
+{q:"Reciprocal of 2/5:",opts:["5/2","2/5","10","0.4"],ans:"5/2",exp:"Flip numerator and denominator."},
+{q:"3!+2!=?",opts:["5","7","8","10"],ans:"8",exp:"6+2=8."},
+{q:"P={1,2,3}, Q={2,3,4}. P∩Q=?",opts:["{1,2,3,4}","{2,3}","{1,4}","{}"],ans:"{2,3}",exp:"Elements in both sets."},
+{q:"Solve 2x+y=7, x=2. Find y.",opts:["1","2","3","4"],ans:"3",exp:"4+y=7, y=3."},
+{q:"Right triangle legs 3 and 4. Hypotenuse:",opts:["5","6","7","8"],ans:"5",exp:"√(9+16)=5."},
+{q:"3/4 as a percentage:",opts:["34%","50%","70%","75%"],ans:"75%",exp:"3/4×100=75%."},
+{q:"Next term: 2,4,8,16,__",opts:["18","20","24","32"],ans:"32",exp:"×2 each time."},
+{q:"Mode of 3,5,5,7,8,5,9:",opts:["5","6","7","8"],ans:"5",exp:"5 appears 3 times."},
+{q:"Volume of cube side 3cm:",opts:["9 cm³","18 cm³","27 cm³","81 cm³"],ans:"27 cm³",exp:"3³=27 cm³."},
+{q:"log₁₀1000=?",opts:["2","3","4","10"],ans:"3",exp:"10³=1000."},
+{q:"If sin θ=3/5, find cos θ.",opts:["3/4","4/5","5/3","4/3"],ans:"4/5",exp:"3-4-5 triangle."},
+{q:"Expand (x+3)²:",opts:["x²+6","x²+9","x²+3x+9","x²+6x+9"],ans:"x²+6x+9",exp:"x²+2(3)x+9."},
+{q:"Solve 3(x-2)=15:",opts:["3","5","7","9"],ans:"7",exp:"x-2=5, x=7."},
+{q:"Sum of first 5 natural numbers:",opts:["10","12","15","20"],ans:"15",exp:"1+2+3+4+5=15."},
+{q:"y=3x²-1, x=2. Find y.",opts:["5","11","12","23"],ans:"11",exp:"3(4)-1=11."},
+{q:"200m×150m in hectares:",opts:["2 ha","3 ha","4 ha","5 ha"],ans:"3 ha",exp:"30000/10000=3 ha."},
+{q:"(2/3)÷(4/9)=?",opts:["1/2","3/2","8/27","2/3"],ans:"3/2",exp:"2/3×9/4=3/2."},
+{q:"Complement of 35°:",opts:["35°","45°","55°","65°"],ans:"55°",exp:"90-35=55°."},
+{q:"60% of 40 are girls. Boys:",opts:["14","16","18","24"],ans:"16",exp:"Girls=24; boys=16."},
+{q:"x/5+2=6. Find x.",opts:["16","18","20","22"],ans:"20",exp:"x/5=4, x=20."},
+{q:"2⁰+3⁰+4⁰=?",opts:["3","9","0","24"],ans:"3",exp:"1+1+1=3."},
+{q:"Median of 3,7,2,9,5:",opts:["3","5","7","9"],ans:"5",exp:"Ordered: 2,3,5,7,9; middle=5."},
+{q:"₦500,000 depreciated 10%. New value:",opts:["₦400,000","₦450,000","₦490,000","₦550,000"],ans:"₦450,000",exp:"500,000-50,000=₦450,000."},
+{q:"⁵P₂=?",opts:["10","15","20","25"],ans:"20",exp:"5×4=20."},
+{q:"2log3+log4-log36=?",opts:["0","1","2","log3"],ans:"0",exp:"log(36/36)=log1=0."},
+{q:"a:b=3:5, b=20. Find a.",opts:["8","10","12","15"],ans:"12",exp:"a=3×20/5=12."},
+{q:"Solve |2x-3|=7:",opts:["x=5 or x=-2","x=5 or x=2","x=-5 or x=2","x=5 only"],ans:"x=5 or x=-2",exp:"2x-3=±7."},
+{q:"Perpendicular gradient to y=2x+1:",opts:["-2","-1/2","1/2","2"],ans:"-1/2",exp:"m⊥=-1/m."},
+{q:"GP first=2, ratio=3. 4th term:",opts:["18","27","54","81"],ans:"54",exp:"2×3³=54."},
+{q:"∑r for r=1 to 4:",opts:["6","8","10","12"],ans:"10",exp:"1+2+3+4=10."},
+{q:"0.00045 in standard form:",opts:["4.5×10⁻³","4.5×10⁻⁴","45×10⁻⁵","4.5×10⁴"],ans:"4.5×10⁻⁴",exp:"4 decimal places."},
+{q:"Angle subtended by diameter at circumference:",opts:["45°","60°","90°","180°"],ans:"90°",exp:"Angle in semicircle."},
+{q:"P(A)=0.3, P(B)=0.5, independent. P(A∩B):",opts:["0.15","0.2","0.3","0.8"],ans:"0.15",exp:"0.3×0.5=0.15."},
+{q:"Solve 2x²-8=0:",opts:["x=±2","x=±4","x=2 only","x=4 only"],ans:"x=±2",exp:"x²=4, x=±2."},
+{q:"Find n if ⁿC₃=10:",opts:["4","5","6","7"],ans:"5",exp:"⁵C₃=10 ✓"},
+{q:"Range of 4,7,2,9,1,6:",opts:["5","7","8","9"],ans:"8",exp:"9-1=8."},
+{q:"(0.2)²×(0.5)²=?",opts:["0.001","0.01","0.02","0.1"],ans:"0.01",exp:"0.04×0.25=0.01."},
+{q:"Rectangle area=48cm², width=6cm. Length:",opts:["6 cm","7 cm","8 cm","9 cm"],ans:"8 cm",exp:"48/6=8 cm."},
+{q:"If tan θ=1, θ=?",opts:["30°","45°","60°","90°"],ans:"45°",exp:"tan 45°=1."},
+{q:"Simplify (3x²y)(2xy²):",opts:["5x³y³","6x³y³","6x²y²","5x²y²"],ans:"6x³y³",exp:"Multiply coefficients, add powers."},
+{q:"Solve log₂(x+1)=3:",opts:["5","6","7","8"],ans:"7",exp:"x+1=8, x=7."},
+{q:"10th term of AP 3,7,11,...:",opts:["37","39","41","43"],ans:"39",exp:"3+9×4=39."},
+{q:"Area: base=10cm, height=6cm:",opts:["16 cm²","30 cm²","60 cm²","120 cm²"],ans:"30 cm²",exp:"½×10×6=30 cm²."},
+{q:"x²+bx+9=(x+3)². Find b.",opts:["3","6","9","12"],ans:"6",exp:"(x+3)²=x²+6x+9."},
+{q:"Sum AP: n=10, first=2, last=20:",opts:["100","110","120","130"],ans:"110",exp:"10/2×22=110."},
+{q:"P inversely as Q. P=6,Q=4. P when Q=12:",opts:["1","2","3","4"],ans:"2",exp:"PQ=24; P=2."},
+{q:"∛216=?",opts:["4","5","6","7"],ans:"6",exp:"6³=216."},
+{q:"2^(x+1)=16. Find x.",opts:["2","3","4","5"],ans:"3",exp:"x+1=4, x=3."},
+{q:"Circumference r=7cm (π=22/7):",opts:["22 cm","44 cm","66 cm","88 cm"],ans:"44 cm",exp:"2×22/7×7=44 cm."},
+{q:"A={2,4,6,8}, B={1,2,3,4}. A∪B=?",opts:["{1,2,3,4,6,8}","{2,4}","{1,3}","{6,8}"],ans:"{1,2,3,4,6,8}",exp:"All elements from both sets."},
+],
+eng:[
+{q:"Opposite of BENEVOLENT:",opts:["Kind","Generous","Malevolent","Charitable"],ans:"Malevolent",exp:"Malevolent=wishing harm."},
+{q:"Fill gap: 'Students __ assignment before deadline.'",opts:["submitted","submit","submitting","have submit"],ans:"submitted",exp:"Past tense for completed action."},
+{q:"'The wind howled' — figure of speech:",opts:["Simile","Metaphor","Personification","Hyperbole"],ans:"Personification",exp:"Wind given human action."},
+{q:"Correctly spelt:",opts:["Accomodation","Accommodation","Acommodation","Accommodasion"],ans:"Accommodation",exp:"Double c and double m."},
+{q:"Plural of 'phenomenon':",opts:["Phenomenons","Phenomenas","Phenomena","Phenomenies"],ans:"Phenomena",exp:"Greek origin."},
+{q:"Indirect object in 'She gave him a book':",opts:["She","him","a book","gave"],ans:"him",exp:"Recipient of direct object."},
+{q:"Correct sentence:",opts:["Neither of them are right.","Neither of them is right.","Neither were right.","Neither be right."],ans:"Neither of them is right.",exp:"'Neither' takes singular verb."},
+{q:"'Gregarious' means:",opts:["Lonely","Sociable","Aggressive","Timid"],ans:"Sociable",exp:"Enjoys social groups."},
+{q:"'Although it was raining' clause type:",opts:["Noun","Relative","Adverbial","Adjectival"],ans:"Adverbial",exp:"Modifies verb 'played'."},
+{q:"Correct semicolon use:",opts:["I love reading; books are great.","I love reading; and books.","Reading; is my hobby.","I; love reading."],ans:"I love reading; books are great.",exp:"Joins two independent clauses."},
+{q:"Antonym of 'verbose':",opts:["Lengthy","Concise","Wordy","Elaborate"],ans:"Concise",exp:"Brief and to the point."},
+{q:"'To bite the bullet' means:",opts:["Eat ammunition","Endure painful situation","Argue aggressively","Act rashly"],ans:"Endure painful situation",exp:"Tolerate difficulty stoically."},
+{q:"'Quickly' in 'She ran quickly' is a:",opts:["Adjective","Verb","Adverb","Noun"],ans:"Adverb",exp:"Modifies verb 'ran'."},
+{q:"Passive of 'The teacher taught the students':",opts:["Students were taught by the teacher.","Teacher was taught.","Students taught.","Teaching was done."],ans:"Students were taught by the teacher.",exp:"Object becomes subject."},
+{q:"Word rhyming with 'bouquet':",opts:["Bucket","Okay","Blanket","Basket"],ans:"Okay",exp:"'boo-KAY' rhymes with okay."},
+{q:"Correctly punctuated:",opts:["Its a lovely day.","It's a lovely day.","Its' a lovely day.","It is, a lovely day."],ans:"It's a lovely day.",exp:"It's=It is."},
+{q:"'Ephemeral' means:",opts:["Permanent","Long-lasting","Short-lived","Ancient"],ans:"Short-lived",exp:"Lasts a very short time."},
+{q:"Error in 'Each of the boys have done their work':",opts:["Each","have","their","work"],ans:"have",exp:"'Each' is singular → 'has'."},
+{q:"Word imitating sound it describes:",opts:["Alliteration","Onomatopoeia","Assonance","Hyperbole"],ans:"Onomatopoeia",exp:"E.g., buzz, hiss."},
+{q:"'The pen is mightier than the sword' is:",opts:["Simile","Irony","Metaphor","Oxymoron"],ans:"Metaphor",exp:"Direct comparison."},
+{q:"'I wish I __ taller.' Correct form:",opts:["am","was","were","be"],ans:"were",exp:"Subjunctive mood."},
+{q:"'Loquacious' means:",opts:["Silent","Talkative","Intelligent","Lazy"],ans:"Talkative",exp:"Talks a great deal."},
+{q:"Correctly spelt:",opts:["Occassion","Occasion","Occassion","Ocassion"],ans:"Occasion",exp:"One c, double s."},
+{q:"Subject of 'Running is fun':",opts:["Running","is","fun","None"],ans:"Running",exp:"Gerund as subject."},
+{q:"'A penny for your thoughts' is:",opts:["Idiom","Simile","Onomatopoeia","Alliteration"],ans:"Idiom",exp:"Means 'what are you thinking?'"},
+{q:"Synonym of 'DILIGENT':",opts:["Lazy","Hardworking","Careless","Reckless"],ans:"Hardworking",exp:"Showing careful effort."},
+{q:"Conjunction in 'She studied hard but failed':",opts:["She","hard","but","failed"],ans:"but",exp:"Coordinating conjunction."},
+{q:"'Ameliorate' means:",opts:["Worsen","Improve","Ignore","Destroy"],ans:"Improve",exp:"Make something bad better."},
+{q:"Word with stress on second syllable:",opts:["TELevision","preFER","ANswer","PROtest (noun)"],ans:"preFER",exp:"Stress on 'FER'."},
+{q:"Plural of 'criterion':",opts:["Criterions","Criterias","Criteria","Criterium"],ans:"Criteria",exp:"Greek/Latin plural."},
+{q:"'As brave as a lion' is:",opts:["Metaphor","Simile","Hyperbole","Personification"],ans:"Simile",exp:"Comparison using 'as'."},
+{q:"Correct sentence:",opts:["He don't know.","He doesn't knows.","He doesn't know the answer.","He not know."],ans:"He doesn't know the answer.",exp:"3rd person: doesn't + base verb."},
+{q:"Antonym of 'LUCID':",opts:["Clear","Bright","Obscure","Vivid"],ans:"Obscure",exp:"Lucid=clear; obscure=unclear."},
+{q:"'MYOPIC' means:",opts:["Far-sighted","Near-sighted","Blind","Keen-eyed"],ans:"Near-sighted",exp:"Short-sighted."},
+{q:"Word formed from initial letters:",opts:["Acronym","Homonym","Synonym","Antonym"],ans:"Acronym",exp:"E.g., WAEC, JAMB."},
+{q:"Adjectival clause in 'The book that I bought is expensive':",opts:["The book","that I bought","is expensive","I bought"],ans:"that I bought",exp:"Modifies noun 'book'."},
+{q:"'Incessant' means:",opts:["Occasional","Continuous","Rare","Sudden"],ans:"Continuous",exp:"Never stopping."},
+{q:"Passive of 'People speak English worldwide':",opts:["English is spoken worldwide.","English speaks.","English was spoken.","English spoken."],ans:"English is spoken worldwide.",exp:"Object becomes subject."},
+{q:"'Ubiquitous' means:",opts:["Rare","Found everywhere","Dangerous","Beautiful"],ans:"Found everywhere",exp:"Present everywhere."},
+{q:"Device in 'O Death, where is thy sting?':",opts:["Simile","Apostrophe","Oxymoron","Litotes"],ans:"Apostrophe",exp:"Addressing absent entity."},
+{q:"Tag: 'She can swim, __ she?'",opts:["can't","isn't","doesn't","won't"],ans:"can't",exp:"Positive → negative tag."},
+{q:"'CACOPHONY' means:",opts:["Pleasant sound","Harsh sound","Loud sound","Soft sound"],ans:"Harsh sound",exp:"Discordant mixture."},
+{q:"Error in 'Between you and I, he is wrong':",opts:["Between","I","he","wrong"],ans:"I",exp:"After preposition: use 'me'."},
+{q:"'The news __ shocking.' Correct verb:",opts:["are","were","is","have been"],ans:"is",exp:"'News' is uncountable; singular."},
+{q:"'ENERVATE' means:",opts:["Energise","Weaken","Enlighten","Excite"],ans:"Weaken",exp:"Drain of energy."},
+{q:"'She sells seashells by the seashore' is:",opts:["Assonance","Alliteration","Onomatopoeia","Rhyme"],ans:"Alliteration",exp:"Repetition of 's' sound."},
+{q:"Correct sentence (subject-verb):",opts:["The team are playing.","The team is playing well.","The teams is playing.","A team are playing."],ans:"The team is playing well.",exp:"Collective noun → singular verb."},
+{q:"'PRODIGAL' means:",opts:["Thrifty","Wasteful","Generous","Talented"],ans:"Wasteful",exp:"Recklessly extravagant."},
+{q:"'Life is a journey' is:",opts:["Simile","Metaphor","Irony","Allusion"],ans:"Metaphor",exp:"Direct comparison."},
+{q:"Tag: 'He hardly ever comes, __ he?'",opts:["does he","doesn't he","hasn't he","isn't he"],ans:"does he",exp:"'Hardly' = negative → positive tag."},
+{q:"Correctly spelt:",opts:["Calender","Calander","Calendar","Calandar"],ans:"Calendar",exp:"C-A-L-E-N-D-A-R."},
+{q:"'OBSEQUIOUS' means:",opts:["Proud","Excessively obedient","Stubborn","Rude"],ans:"Excessively obedient",exp:"Fawning; eager to please."},
+{q:"Noun clause in 'What he said surprised us':",opts:["What he said","surprised us","he said","What he"],ans:"What he said",exp:"Functions as subject."},
+{q:"Correct homophone: 'She could not __ the pain.'",opts:["bear","bare","beer","bier"],ans:"bear",exp:"Bear=to endure."},
+{q:"'MAGNANIMOUS' means:",opts:["Stingy","Generous and forgiving","Angry","Boastful"],ans:"Generous and forgiving",exp:"Noble and generous."},
+{q:"'Alas' in 'Alas! We lost' is:",opts:["Noun","Verb","Interjection","Adverb"],ans:"Interjection",exp:"Expresses sudden emotion."},
+{q:"Correct spelling:",opts:["Accomodate","Acommodate","Accommodate","Acomodate"],ans:"Accommodate",exp:"Double c, double m."},
+{q:"Correct preposition: 'She is good __ maths.'",opts:["in","on","at","for"],ans:"at",exp:"'Good at' is the collocation."},
+{q:"Tense: 'By next year she will have graduated.'",opts:["Simple future","Future perfect","Future continuous","Past perfect"],ans:"Future perfect",exp:"Will have + past participle."},
+{q:"Opposite of 'TACITURN':",opts:["Quiet","Loquacious","Sad","Slow"],ans:"Loquacious",exp:"Taciturn=silent."},
+{q:"'FAIT ACCOMPLI' means:",opts:["Undoable","A done deal","A failure","An agreement"],ans:"A done deal",exp:"French: accomplished fact."},
+{q:"Correct sentence:",opts:["She has went.","She has gone to school.","She have gone.","She gone."],ans:"She has gone to school.",exp:"Has + gone (past participle)."},
+{q:"'SYCOPHANT' means:",opts:["Leader","Flatterer","Enemy","Scholar"],ans:"Flatterer",exp:"Flatters for personal gain."},
+{q:"'The silence screamed at him' is:",opts:["Simile","Irony","Oxymoron","Personification"],ans:"Personification",exp:"Silence given human action."},
+{q:"Odd one out: chair, table, desk, run",opts:["chair","table","desk","run"],ans:"run",exp:"Others are furniture."},
+{q:"'PENULTIMATE' means:",opts:["First","Last","Second to last","Third to last"],ans:"Second to last",exp:"One before last."},
+{q:"'Behind schedule' means:",opts:["Ahead of time","On time","Running late","Finished"],ans:"Running late",exp:"Not progressing as planned."},
+{q:"Error in 'The datas are incorrect':",opts:["The","datas","are","incorrect"],ans:"datas",exp:"'Data' is already plural."},
+{q:"Correct article: '__ honest man is hard to find.'",opts:["A","An","The","No article"],ans:"An",exp:"'Honest' starts with vowel sound."},
+{q:"'EQUIVOCATE' means:",opts:["Speak clearly","Speak ambiguously","Stay silent","Shout"],ans:"Speak ambiguously",exp:"Avoid commitment through ambiguity."},
+{q:"'She has a heart of stone' is:",opts:["Simile","Metaphor","Alliteration","Irony"],ans:"Metaphor",exp:"Heart compared to stone."},
+{q:"'EPHEMERAL' is closest to:",opts:["Lasting","Fleeting","Strong","Clear"],ans:"Fleeting",exp:"Short-lived; transient."},
+{q:"Correct verb form: 'I __ there yesterday.'",opts:["go","goes","went","gone"],ans:"went",exp:"Past simple."},
+{q:"'GARRULOUS' means:",opts:["Reserved","Excessively talkative","Intelligent","Fierce"],ans:"Excessively talkative",exp:"Chattering; rambling."},
+{q:"Tautology in 'Return back to base':",opts:["Return","back","to","base"],ans:"back",exp:"'Return' already means going back."},
+{q:"Closest to ENIGMATIC:",opts:["Simple","Clear","Mysterious","Obvious"],ans:"Mysterious",exp:"Difficult to understand."},
+{q:"'PERSPICACIOUS' means:",opts:["Dull","Having keen insight","Careless","Aggressive"],ans:"Having keen insight",exp:"Ready insight into things."},
+{q:"Gerund in 'Swimming is good exercise':",opts:["Swimming","is","good","exercise"],ans:"Swimming",exp:"Verb form (-ing) used as noun."},
+],
+bio:[
+{q:"Powerhouse of the cell:",opts:["Nucleus","Ribosome","Mitochondria","Golgi apparatus"],ans:"Mitochondria",exp:"Produces ATP."},
+{q:"Universal blood donor:",opts:["A","B","AB","O"],ans:"O",exp:"O- donates to all."},
+{q:"Photosynthesis occurs in:",opts:["Mitochondria","Ribosome","Chloroplast","Vacuole"],ans:"Chloroplast",exp:"Contains chlorophyll."},
+{q:"Plant water loss through leaves:",opts:["Transpiration","Respiration","Perspiration","Evaporation"],ans:"Transpiration",exp:"Through stomata."},
+{q:"Organ producing insulin:",opts:["Liver","Kidney","Pancreas","Spleen"],ans:"Pancreas",exp:"Islets of Langerhans."},
+{q:"DNA replication phase:",opts:["G1","S phase","G2","M phase"],ans:"S phase",exp:"Synthesis phase."},
+{q:"Basic unit of heredity:",opts:["Chromosome","Gene","Allele","Nucleus"],ans:"Gene",exp:"DNA segment encoding a trait."},
+{q:"Kingdom of fungi:",opts:["Plantae","Animalia","Fungi","Protista"],ans:"Fungi",exp:"Distinct kingdom."},
+{q:"Cell division producing gametes:",opts:["Mitosis","Meiosis","Binary fission","Budding"],ans:"Meiosis",exp:"Haploid gametes."},
+{q:"Gas released in photosynthesis:",opts:["CO₂","Nitrogen","Oxygen","Hydrogen"],ans:"Oxygen",exp:"By-product of water splitting."},
+{q:"Fluid-mosaic model describes:",opts:["Nucleus","Cell wall","Cell membrane","Mitochondria"],ans:"Cell membrane",exp:"Phospholipid bilayer."},
+{q:"Haemoglobin found in:",opts:["WBC","Platelets","RBC","Plasma"],ans:"RBC",exp:"Carries oxygen."},
+{q:"Brain part controlling balance:",opts:["Cerebrum","Medulla","Cerebellum","Hypothalamus"],ans:"Cerebellum",exp:"Movement and balance."},
+{q:"Osmosis: water moves from:",opts:["High solute","Low water potential","High to low water potential","Low to high solute"],ans:"High to low water potential",exp:"Through semi-permeable membrane."},
+{q:"Scientific name of humans:",opts:["Homo erectus","Homo sapiens","Homo habilis","Homo neanderthalensis"],ans:"Homo sapiens",exp:"Latin for 'wise man'."},
+{q:"Vitamin produced by sunlight:",opts:["Vitamin A","Vitamin B12","Vitamin C","Vitamin D"],ans:"Vitamin D",exp:"UV triggers skin synthesis."},
+{q:"Enzyme breaking starch in mouth:",opts:["Pepsin","Lipase","Amylase","Trypsin"],ans:"Amylase",exp:"Salivary amylase."},
+{q:"Reproduction requiring two parents:",opts:["Budding","Binary fission","Sexual","Vegetative"],ans:"Sexual",exp:"Fertilisation of gametes."},
+{q:"Function of nephron:",opts:["Digest food","Filter blood/form urine","Produce hormones","Exchange gases"],ans:"Filter blood/form urine",exp:"Kidney functional unit."},
+{q:"Vitamin C deficiency causes:",opts:["Rickets","Scurvy","Beriberi","Pellagra"],ans:"Scurvy",exp:"Bleeding gums, poor immunity."},
+{q:"Normal human chromosome count:",opts:["23","44","46","48"],ans:"46",exp:"23 pairs."},
+{q:"Blood component fighting infection:",opts:["RBC","Platelets","WBC","Plasma"],ans:"WBC",exp:"Leucocytes; immune system."},
+{q:"Site of protein synthesis:",opts:["Nucleus","Mitochondria","Ribosome","Golgi body"],ans:"Ribosome",exp:"Translates mRNA to proteins."},
+{q:"'Biodiversity' refers to:",opts:["Number of animals","Variety of life forms","Number of plants","Types of habitats"],ans:"Variety of life forms",exp:"Variety of organisms."},
+{q:"Breaking down glucose for energy:",opts:["Photosynthesis","Transpiration","Respiration","Digestion"],ans:"Respiration",exp:"Glucose+O₂→CO₂+H₂O+ATP."},
+{q:"Vacuole function in plant cells:",opts:["Protein synthesis","Storage of sap/water","Energy production","Cell division"],ans:"Storage of sap/water",exp:"Maintains turgor pressure."},
+{q:"Vitamin essential for blood clotting:",opts:["Vitamin A","Vitamin C","Vitamin D","Vitamin K"],ans:"Vitamin K",exp:"Required for clotting factors."},
+{q:"Plant cell wall made of:",opts:["Protein","Starch","Cellulose","Chitin"],ans:"Cellulose",exp:"Cellulose fibres."},
+{q:"Malaria caused by:",opts:["Bacterium","Virus","Protozoan","Fungus"],ans:"Protozoan",exp:"Plasmodium; Anopheles mosquito."},
+{q:"Molecule carrying genetic information:",opts:["RNA","ATP","DNA","ADP"],ans:"DNA",exp:"Deoxyribonucleic acid."},
+{q:"Energy flows in food chain from:",opts:["Consumer to producer","Producer to consumer","Decomposer to producer","Consumer to decomposer"],ans:"Producer to consumer",exp:"Producers→Primary consumers."},
+{q:"Budding is:",opts:["Sexual","Asexual","Both","Neither"],ans:"Asexual",exp:"Offspring from parent organism."},
+{q:"Eye part controlling light entry:",opts:["Cornea","Retina","Iris","Lens"],ans:"Iris",exp:"Controls pupil size."},
+{q:"Mineral essential for strong bones:",opts:["Iron","Calcium","Sodium","Potassium"],ans:"Calcium",exp:"Main mineral in bones."},
+{q:"Plants make food by:",opts:["Respiration","Digestion","Photosynthesis","Absorption"],ans:"Photosynthesis",exp:"CO₂+H₂O+light→glucose+O₂."},
+{q:"Antibodies produced by:",opts:["RBC","Platelets","B-lymphocytes","T-lymphocytes"],ans:"B-lymphocytes",exp:"B-cells differentiate to plasma cells."},
+{q:"Organ removing excess water from blood:",opts:["Liver","Lungs","Kidney","Skin"],ans:"Kidney",exp:"Regulates water balance."},
+{q:"Animals eating only plants:",opts:["Carnivore","Omnivore","Herbivore","Detritivore"],ans:"Herbivore",exp:"Plant-only feeders."},
+{q:"Backbone also called:",opts:["Femur","Vertebral column","Sternum","Scapula"],ans:"Vertebral column",exp:"Protects spinal cord."},
+{q:"Gas plants absorb in photosynthesis:",opts:["Oxygen","Nitrogen","CO₂","Hydrogen"],ans:"CO₂",exp:"Carbon source."},
+{q:"Membrane surrounding nucleus:",opts:["Cell membrane","Nuclear envelope","Tonoplast","Plasma membrane"],ans:"Nuclear envelope",exp:"Double-layered membrane."},
+{q:"Iodine deficiency causes:",opts:["Rickets","Anaemia","Goitre","Kwashiorkor"],ans:"Goitre",exp:"Enlarged thyroid gland."},
+{q:"Amoeba belongs to kingdom:",opts:["Monera","Fungi","Protista","Animalia"],ans:"Protista",exp:"Unicellular eukaryote."},
+{q:"Bile produced by:",opts:["Stomach","Pancreas","Liver","Gallbladder"],ans:"Liver",exp:"Stored in gallbladder."},
+{q:"Universal blood recipient:",opts:["A","B","O","AB"],ans:"AB",exp:"AB+ receives from all."},
+{q:"Function of alveoli:",opts:["Produce mucus","Gas exchange","Filter blood","Produce enzymes"],ans:"Gas exchange",exp:"O₂/CO₂ exchange."},
+{q:"Chromosomes made of DNA and:",opts:["Lipids","Carbohydrates","Proteins","Cellulose"],ans:"Proteins",exp:"DNA wrapped around histones."},
+{q:"Pigment giving skin colour:",opts:["Haemoglobin","Chlorophyll","Melanin","Carotene"],ans:"Melanin",exp:"Produced by melanocytes."},
+{q:"Nutrient providing most energy per gram:",opts:["Carbohydrate","Protein","Fat","Vitamins"],ans:"Fat",exp:"9 kcal/g."},
+{q:"Brain part controlling breathing:",opts:["Cerebrum","Cerebellum","Medulla oblongata","Hypothalamus"],ans:"Medulla oblongata",exp:"Controls autonomic functions."},
+{q:"Function of stomata:",opts:["Absorb minerals","Gas exchange","Produce glucose","Support leaf"],ans:"Gas exchange",exp:"CO₂ in, O₂ out."},
+{q:"Water absorption by seeds before germination:",opts:["Transpiration","Plasmolysis","Imbibition","Osmosis"],ans:"Imbibition",exp:"Absorption before sprouting."},
+{q:"Mycobacterium tuberculosis causes:",opts:["Malaria","Cholera","Tuberculosis","Typhoid"],ans:"Tuberculosis",exp:"TB bacterium."},
+{q:"Primary function of RBC:",opts:["Fight infection","Transport oxygen","Clot blood","Produce antibodies"],ans:"Transport oxygen",exp:"Via haemoglobin."},
+{q:"Organism causing disease:",opts:["Parasite","Pathogen","Predator","Producer"],ans:"Pathogen",exp:"Disease-causing microorganism."},
+{q:"Outer skin layer:",opts:["Dermis","Hypodermis","Epidermis","Endodermis"],ans:"Epidermis",exp:"Outermost protective layer."},
+{q:"Role of decomposers:",opts:["Produce food","Consume animals","Break down dead matter","Pollinate flowers"],ans:"Break down dead matter",exp:"Recycle nutrients."},
+{q:"Function of spleen:",opts:["Digest food","Filter blood/destroy old RBCs","Produce insulin","Regulate temperature"],ans:"Filter blood/destroy old RBCs",exp:"Removes damaged RBCs."},
+{q:"Organ responsible for detoxification:",opts:["Kidney","Heart","Liver","Lung"],ans:"Liver",exp:"Detoxifies chemicals."},
+{q:"Largest human body organ:",opts:["Liver","Brain","Skin","Intestine"],ans:"Skin",exp:"Largest by surface area."},
+{q:"Enzymes are biological:",opts:["Lipids","Carbohydrates","Proteins","Vitamins"],ans:"Proteins",exp:"Biological catalysts."},
+{q:"Species developing over generations:",opts:["Adaptation","Natural selection","Evolution","Mutation"],ans:"Evolution",exp:"Change in inherited traits."},
+{q:"Gas used in aerobic respiration:",opts:["CO₂","Nitrogen","Oxygen","Hydrogen"],ans:"Oxygen",exp:"Produces ATP."},
+{q:"Blood vessel carrying blood from heart:",opts:["Vein","Capillary","Artery","Venule"],ans:"Artery",exp:"Carries oxygenated blood."},
+{q:"Study of heredity and variation:",opts:["Ecology","Genetics","Physiology","Taxonomy"],ans:"Genetics",exp:"How traits are inherited."},
+{q:"Zygote formed by:",opts:["Mitosis","Meiosis","Fertilisation","Budding"],ans:"Fertilisation",exp:"Sperm+egg fusion."},
+{q:"Plant structure absorbing water:",opts:["Leaves","Stem","Root hair","Flower"],ans:"Root hair",exp:"Increases surface area."},
+{q:"Organisms making their own food:",opts:["Heterotrophs","Autotrophs","Decomposers","Parasites"],ans:"Autotrophs",exp:"Via photosynthesis."},
+{q:"Blood clotting involves:",opts:["Leucocytes","Erythrocytes","Thrombocytes","Lymphocytes"],ans:"Thrombocytes",exp:"Platelets initiate clotting."},
+{q:"Hormone controlling blood sugar:",opts:["Adrenaline","Thyroxine","Insulin","Oestrogen"],ans:"Insulin",exp:"Lowers blood glucose."},
+{q:"Corpus callosum function:",opts:["Controls balance","Connects brain hemispheres","Regulates breathing","Stores memory"],ans:"Connects brain hemispheres",exp:"Connects left and right hemispheres."},
+{q:"Peristalsis refers to:",opts:["Protein digestion","Wave-like gut contractions","Glucose absorption","Bile secretion"],ans:"Wave-like gut contractions",exp:"Pushes food through digestive tract."},
+{q:"Genetic material in viruses:",opts:["Only DNA","Only RNA","DNA or RNA","Neither"],ans:"DNA or RNA",exp:"Either DNA or RNA."},
+{q:"Kwashiorkor caused by deficiency of:",opts:["Carbohydrates","Fats","Proteins","Vitamins"],ans:"Proteins",exp:"Severe protein malnutrition."},
+{q:"Seasonal movement of animals:",opts:["Osmosis","Migration","Transpiration","Evolution"],ans:"Migration",exp:"Movement to better conditions."},
+{q:"'Rigor mortis' refers to:",opts:["Rapid heartbeat","Muscle stiffening after death","Brain death","Skin discolouration"],ans:"Muscle stiffening after death",exp:"Due to ATP depletion."},
+{q:"Turgor pressure refers to:",opts:["Pressure from outside cell","Pressure inside cell pushing wall","Osmotic concentration","Cell wall rigidity"],ans:"Pressure inside cell pushing wall",exp:"Water pressure pushing outward."},
+{q:"Process maintaining constant internal body conditions:",opts:["Excretion","Homeostasis","Respiration","Reproduction"],ans:"Homeostasis",exp:"Maintains stable internal environment."},
+],
+phy:[
+{q:"Which is a vector quantity?",opts:["Speed","Mass","Temperature","Velocity"],ans:"Velocity",exp:"Has magnitude and direction."},
+{q:"SI unit of force:",opts:["Joule","Watt","Newton","Pascal"],ans:"Newton",exp:"Symbol N."},
+{q:"Weight of 5kg (g=10m/s²):",opts:["5 N","10 N","50 N","500 N"],ans:"50 N",exp:"W=mg=50 N."},
+{q:"Newton's Third Law:",opts:["F=ma","Action=reaction","Objects at rest stay","Energy conserved"],ans:"Action=reaction",exp:"Equal and opposite reaction."},
+{q:"Wave requiring a medium:",opts:["Radio","Light","Sound","X-rays"],ans:"Sound",exp:"Mechanical wave."},
+{q:"Speed of light in vacuum:",opts:["3×10⁶ m/s","3×10⁸ m/s","3×10¹⁰ m/s","3×10⁴ m/s"],ans:"3×10⁸ m/s",exp:"~3×10⁸ m/s."},
+{q:"Ohm's Law: I is ___ V at constant R:",opts:["Inversely proportional to","Directly proportional to","Equal to","Independent of"],ans:"Directly proportional to",exp:"V=IR."},
+{q:"Mirror in car headlights:",opts:["Plane","Concave","Convex","Cylindrical"],ans:"Concave",exp:"Converges to parallel beam."},
+{q:"Unit of resistance:",opts:["Ampere","Volt","Ohm","Watt"],ans:"Ohm",exp:"Symbol Ω."},
+{q:"Straw bent in water due to:",opts:["Reflection","Diffraction","Refraction","Dispersion"],ans:"Refraction",exp:"Light bends between media."},
+{q:"Energy in stretched spring:",opts:["Kinetic","Thermal","Elastic potential","Chemical"],ans:"Elastic potential",exp:"Stored elastic PE."},
+{q:"Nigeria mains electricity frequency:",opts:["50 Hz","60 Hz","100 Hz","220 Hz"],ans:"50 Hz",exp:"220V, 50 Hz."},
+{q:"Gamma, X-ray, radio waves are:",opts:["Mechanical","Electromagnetic","Sound","Longitudinal only"],ans:"Electromagnetic",exp:"EM spectrum."},
+{q:"Equilibrium: net force is:",opts:["Maximum","Minimum","Unity","Zero"],ans:"Zero",exp:"Zero acceleration."},
+{q:"Good conductor of electricity:",opts:["Glass","Rubber","Copper","Wood"],ans:"Copper",exp:"Free electrons."},
+{q:"Liquid to gas at boiling point:",opts:["Melting","Condensation","Evaporation","Vaporisation"],ans:"Vaporisation",exp:"At boiling point."},
+{q:"P=F/A. F=20N, A=4m². P=?",opts:["5 Pa","10 Pa","80 Pa","24 Pa"],ans:"5 Pa",exp:"20/4=5 Pa."},
+{q:"Lens correcting myopia:",opts:["Convex","Concave","Bifocal","Plane"],ans:"Concave",exp:"Diverging lens."},
+{q:"Particle with no charge:",opts:["Proton","Electron","Neutron","Ion"],ans:"Neutron",exp:"Electrically neutral."},
+{q:"W=Fd. F=10N, d=5m. W=?",opts:["2 J","15 J","50 J","500 J"],ans:"50 J",exp:"10×5=50 J."},
+{q:"SI unit of electric current:",opts:["Volt","Watt","Ampere","Coulomb"],ans:"Ampere",exp:"Symbol A."},
+{q:"V∝T at constant P is:",opts:["Boyle's Law","Charles' Law","Dalton's Law","Newton's Law"],ans:"Charles' Law",exp:"Volume proportional to temperature."},
+{q:"Energy of a moving object:",opts:["Potential","Chemical","Kinetic","Nuclear"],ans:"Kinetic",exp:"KE=½mv²."},
+{q:"Unit of power:",opts:["Joule","Newton","Watt","Pascal"],ans:"Watt",exp:"1W=1J/s."},
+{q:"NOT a renewable energy source:",opts:["Solar","Wind","Coal","Hydroelectric"],ans:"Coal",exp:"Fossil fuel."},
+{q:"4kg, 3m/s². Net force:",opts:["1.3 N","7 N","12 N","24 N"],ans:"12 N",exp:"F=ma=12 N."},
+{q:"Rainbow caused by:",opts:["Reflection","Diffraction","Refraction and dispersion","Interference"],ans:"Refraction and dispersion",exp:"Light disperses in water droplets."},
+{q:"Two 6Ω resistors in parallel:",opts:["12 Ω","6 Ω","3 Ω","1 Ω"],ans:"3 Ω",exp:"R=3 Ω."},
+{q:"Highest frequency EM wave:",opts:["Radio","Infrared","X-rays","Gamma rays"],ans:"Gamma rays",exp:"Highest frequency and energy."},
+{q:"Critical angle relates to:",opts:["Absorption","Total internal reflection","Diffraction","Polarisation"],ans:"Total internal reflection",exp:"Above critical angle."},
+{q:"100W bulb for 2 hours:",opts:["100 J","200 J","720,000 J","200 kJ"],ans:"720,000 J",exp:"100×2×3600=720,000 J."},
+{q:"Distance between successive crests:",opts:["Amplitude","Frequency","Wavelength","Period"],ans:"Wavelength",exp:"λ=crest to crest."},
+{q:"Acceleration due to gravity:",opts:["9.8 cm/s²","9.8 m/s²","98 m/s²","0.98 m/s²"],ans:"9.8 m/s²",exp:"g≈9.8 m/s²."},
+{q:"Heat through vacuum travels by:",opts:["Conduction","Convection","Radiation","Insulation"],ans:"Radiation",exp:"No medium needed."},
+{q:"Ammeter measures:",opts:["Voltage","Resistance","Current","Power"],ans:"Current",exp:"Connected in series."},
+{q:"Unit of frequency:",opts:["Metre","Second","Hertz","Decibel"],ans:"Hertz",exp:"1 Hz=1 cycle/s."},
+{q:"Transformer increasing voltage:",opts:["Step-down","Step-up","Isolating","Current"],ans:"Step-up",exp:"More secondary turns."},
+{q:"Image in plane mirror:",opts:["Real, inverted","Virtual, inverted","Virtual, upright","Real, upright"],ans:"Virtual, upright",exp:"Same size, laterally inverted."},
+{q:"Unit of momentum:",opts:["N","J","kg m/s","W"],ans:"kg m/s",exp:"p=mv."},
+{q:"Light travels through vacuum because:",opts:["It is mechanical","It is electromagnetic","It requires air","It is sound"],ans:"It is electromagnetic",exp:"EM waves self-propagate."},
+{q:"Energy stored in capacitor:",opts:["E=QV","E=½CV²","E=CV","E=Q²/C"],ans:"E=½CV²",exp:"E=½CV²."},
+{q:"Atmospheric pressure measured by:",opts:["Thermometer","Barometer","Manometer","Hygrometer"],ans:"Barometer",exp:"Measures atmospheric pressure."},
+{q:"Boyle's Law: at constant T, P∝:",opts:["V","1/V","T","1/T"],ans:"1/V",exp:"PV=constant."},
+{q:"Half-life is time for:",opts:["Complete decay","Half nuclei to decay","Activity to double","None"],ans:"Half nuclei to decay",exp:"Half of atoms decay."},
+{q:"Horizontal throw follows:",opts:["Straight","Circular","Parabolic","Random"],ans:"Parabolic",exp:"Constant horizontal + increasing vertical."},
+{q:"V=240V, I=5A. Power=?",opts:["48 W","245 W","1200 W","480 W"],ans:"1200 W",exp:"P=240×5=1200 W."},
+{q:"Loudness of sound related to:",opts:["Frequency","Wavelength","Amplitude","Speed"],ans:"Amplitude",exp:"Larger amplitude=louder."},
+{q:"Sun powered by:",opts:["Fission","Fusion","Radioactive decay","Combustion"],ans:"Fusion",exp:"H fused to He."},
+{q:"Unit of magnetic flux density:",opts:["Weber","Tesla","Henry","Farad"],ans:"Tesla",exp:"Symbol T."},
+{q:"SI unit of temperature:",opts:["Celsius","Fahrenheit","Kelvin","Rankine"],ans:"Kelvin",exp:"Thermodynamic temperature."},
+{q:"Earth's escape velocity:",opts:["8 km/s","11.2 km/s","15 km/s","3×10⁸ m/s"],ans:"11.2 km/s",exp:"~11.2 km/s."},
+{q:"At maximum height of vertical throw:",opts:["Maximum velocity","Half initial","Zero velocity","Equal to g"],ans:"Zero velocity",exp:"Vertical velocity=0 at top."},
+{q:"Beta decay emits:",opts:["Alpha particle","Neutron","Electron","Proton"],ans:"Electron",exp:"High-energy electron."},
+{q:"Hydraulic press uses:",opts:["Bernoulli's","Pascal's","Archimedes'","Newton's"],ans:"Pascal's",exp:"Pressure transmits equally in fluid."},
+{q:"SI unit of electric charge:",opts:["Ampere","Volt","Coulomb","Farad"],ans:"Coulomb",exp:"Symbol C."},
+{q:"Mirror always forming virtual image:",opts:["Concave","Plane only","Convex","Both"],ans:"Convex",exp:"Diverging; always virtual."},
+{q:"In series circuit, current is:",opts:["Different","The same","Zero","Maximum"],ans:"The same",exp:"Same current everywhere."},
+{q:"Photoelectric effect: light behaves as:",opts:["A wave","A photon","Magnetic field","Sound"],ans:"A photon",exp:"Einstein's Nobel Prize."},
+{q:"Highest frequency visible colour:",opts:["Red","Orange","Violet","Green"],ans:"Violet",exp:"Shortest wavelength visible."},
+{q:"Kinetic energy formula:",opts:["mgh","½mv²","mv","Fd"],ans:"½mv²",exp:"KE=½mv²."},
+{q:"Echo caused by:",opts:["Refraction","Reflection","Diffraction","Absorption"],ans:"Reflection",exp:"Reflected sound."},
+{q:"Generator converts:",opts:["Electrical to mechanical","Mechanical to electrical","Chemical to electrical","Thermal to kinetic"],ans:"Mechanical to electrical",exp:"Dynamo principle."},
+{q:"Archimedes' principle: upthrust equals:",opts:["Weight of object","Weight of fluid displaced","Mass of fluid","Volume of object"],ans:"Weight of fluid displaced",exp:"Upthrust=weight displaced."},
+{q:"Pitch of sound depends on:",opts:["Amplitude","Frequency","Speed","Wavelength only"],ans:"Frequency",exp:"Higher f=higher pitch."},
+{q:"Angle of reflection when incident at 30° to normal:",opts:["30°","60°","90°","15°"],ans:"30°",exp:"Angle of incidence=angle of reflection."},
+{q:"Type of charge on electrons:",opts:["Positive","Negative","Neutral","Variable"],ans:"Negative",exp:"Electrons=-1 charge."},
+{q:"Rate of change of displacement:",opts:["Speed","Velocity","Acceleration","Force"],ans:"Velocity",exp:"Displacement/time."},
+{q:"Semiconductor conductivity:",opts:["Higher than conductors","Lower than insulators","Between conductors and insulators","Equal to conductors"],ans:"Between conductors and insulators",exp:"Intermediate conductivity."},
+{q:"Force between charges given by:",opts:["Newton's","Ohm's","Coulomb's","Faraday's"],ans:"Coulomb's",exp:"F=kq₁q₂/r²."},
+{q:"Total internal reflection occurs from:",opts:["Less to more dense","More to less dense","Air to glass","Vacuum to water"],ans:"More to less dense",exp:"E.g., glass to air."},
+{q:"Voltmeter measures:",opts:["Current","Resistance","Potential difference","Power"],ans:"Potential difference",exp:"Connected in parallel."},
+{q:"Conserved in elastic collision:",opts:["KE only","Momentum only","Both KE and momentum","Neither"],ans:"Both KE and momentum",exp:"Both conserved in elastic."},
+{q:"Unit of specific heat capacity:",opts:["J/kg","J/(kg·K)","W/m·K","J/K"],ans:"J/(kg·K)",exp:"Energy per unit mass per degree."},
+],
+chem:[
+{q:"Atomic number of Carbon:",opts:["6","8","12","14"],ans:"6",exp:"6 protons."},
+{q:"Which is NOT a mixture?",opts:["Air","Seawater","Brass","Distilled water"],ans:"Distilled water",exp:"Pure substance H₂O."},
+{q:"pH of neutral solution:",opts:["0","7","10","14"],ans:"7",exp:"Below 7=acid; above 7=alkali."},
+{q:"Symbol for Gold:",opts:["Go","Gd","Au","Ag"],ans:"Au",exp:"From Latin 'Aurum'."},
+{q:"Iron ore to iron:",opts:["Electrolysis","Smelting","Fractional distillation","Cracking"],ans:"Smelting",exp:"Heat+coke in blast furnace."},
+{q:"Gas when HCl reacts with Zn:",opts:["Oxygen","CO₂","Hydrogen","Chlorine"],ans:"Hydrogen",exp:"Zn+2HCl→ZnCl₂+H₂↑"},
+{q:"Electrons in neutral Na:",opts:["11","12","23","10"],ans:"11",exp:"Atomic number=11."},
+{q:"Alkanes have:",opts:["Double bonds","Triple bonds","Single bonds only","Benzene rings"],ans:"Single bonds only",exp:"Saturated hydrocarbons."},
+{q:"Bond by sharing electrons:",opts:["Ionic","Metallic","Covalent","Hydrogen"],ans:"Covalent",exp:"Shared electron pairs."},
+{q:"Formula of water:",opts:["H₂O₂","HO","H₂O","H₃O"],ans:"H₂O",exp:"Two H, one O."},
+{q:"Physical change example:",opts:["Burning wood","Rusting iron","Dissolving sugar","Cooking egg"],ans:"Dissolving sugar",exp:"No new substance formed."},
+{q:"One mole contains:",opts:["6.02×10²²","6.02×10²³","6.02×10²⁴","6.02×10²¹"],ans:"6.02×10²³",exp:"Avogadro's number."},
+{q:"Acid donates:",opts:["Electrons","Protons","Neutrons","OH⁻"],ans:"Protons",exp:"Brønsted-Lowry definition."},
+{q:"Most reactive metal:",opts:["Gold","Silver","Copper","Potassium"],ans:"Potassium",exp:"Top of reactivity series."},
+{q:"Fractional distillation separates:",opts:["Salt from water","Crude oil","Sand from water","Iron from steel"],ans:"Crude oil",exp:"By boiling points."},
+{q:"Formula of sodium chloride:",opts:["NaCl","NaOH","Na₂O","NaCO₃"],ans:"NaCl",exp:"Na⁺+Cl⁻."},
+{q:"Rusting is:",opts:["Physical change","Reduction","Oxidation","Neutralisation"],ans:"Oxidation",exp:"Iron+oxygen+water."},
+{q:"Noble gas:",opts:["Nitrogen","Chlorine","Argon","Oxygen"],ans:"Argon",exp:"Group 18; inert."},
+{q:"Acid+Base produces:",opts:["Oxide","Salt and water","Gas","Alkali"],ans:"Salt and water",exp:"Neutralisation."},
+{q:"Liquid to gas below boiling point:",opts:["Condensation","Sublimation","Evaporation","Vaporisation"],ans:"Evaporation",exp:"Surface phenomenon."},
+{q:"Charge of electron:",opts:["+1","-1","0","+2"],ans:"-1",exp:"Electrons carry -1 charge."},
+{q:"Strong acid:",opts:["Ethanoic","Carbonic","Hydrochloric","Citric"],ans:"Hydrochloric",exp:"HCl fully dissociates."},
+{q:"Pure solid from solution by cooling:",opts:["Filtration","Distillation","Crystallisation","Chromatography"],ans:"Crystallisation",exp:"Crystals form on cooling."},
+{q:"Gas turning lime water milky:",opts:["Oxygen","Hydrogen","Carbon dioxide","Nitrogen"],ans:"Carbon dioxide",exp:"CO₂+Ca(OH)₂→CaCO₃."},
+{q:"Neutrons in ¹⁴₆C:",opts:["6","8","14","20"],ans:"8",exp:"14-6=8 neutrons."},
+{q:"Electrolysis of water:",opts:["H₂ cathode, O₂ anode","O₂ cathode, H₂ anode","H₂ both","O₂ both"],ans:"H₂ cathode, O₂ anode",exp:"Cathode reduces; anode oxidises."},
+{q:"Metal liquid at room temperature:",opts:["Iron","Copper","Mercury","Sodium"],ans:"Mercury",exp:"Only liquid metal at RT."},
+{q:"General formula of alkenes:",opts:["CₙH₂ₙ₊₂","CₙH₂ₙ","CₙH₂ₙ₋₂","CₙHₙ"],ans:"CₙH₂ₙ",exp:"One C=C double bond."},
+{q:"Complete combustion of hydrocarbons:",opts:["CO+H₂O","CO₂+H₂O","C+H₂","CO₂ only"],ans:"CO₂+H₂O",exp:"Hydrocarbon+O₂→CO₂+H₂O."},
+{q:"Most abundant element in Earth's crust:",opts:["Silicon","Iron","Aluminium","Oxygen"],ans:"Oxygen",exp:"~46% by mass."},
+{q:"Iron extraction uses:",opts:["Electrolysis","Oxidation","Carbon reduction","Displacement"],ans:"Carbon reduction",exp:"Coke reduces Fe₂O₃."},
+{q:"Isotopes have same:",opts:["Mass number","Neutrons","Atomic number","Density"],ans:"Atomic number",exp:"Same protons, different neutrons."},
+{q:"Gas in fire extinguishers:",opts:["Oxygen","Nitrogen","Carbon dioxide","Hydrogen"],ans:"Carbon dioxide",exp:"CO₂ smothers flames."},
+{q:"Bond in NaCl:",opts:["Covalent","Metallic","Ionic","Hydrogen"],ans:"Ionic",exp:"Na⁺ and Cl⁻."},
+{q:"Alloys are:",opts:["Pure metals","Mixtures of metals","Ionic compounds","Covalent compounds"],ans:"Mixtures of metals",exp:"Two or more metals mixed."},
+{q:"Cathode in electrolysis:",opts:["Oxidation occurs","Reduction occurs","Neutral","Combustion"],ans:"Reduction occurs",exp:"Positive ions gain electrons."},
+{q:"Molecular formula of ethanol:",opts:["CH₄","C₂H₆","C₂H₅OH","C₆H₁₂O₆"],ans:"C₂H₅OH",exp:"Drinking alcohol."},
+{q:"Separating two miscible liquids:",opts:["Filtration","Crystallisation","Fractional distillation","Chromatography"],ans:"Fractional distillation",exp:"Different boiling points."},
+{q:"Catalyst works by:",opts:["Being consumed","Increasing activation energy","Lowering activation energy","Increasing temperature"],ans:"Lowering activation energy",exp:"Alternative pathway."},
+{q:"Main ore of aluminium:",opts:["Haematite","Galena","Bauxite","Malachite"],ans:"Bauxite",exp:"Al₂O₃·2H₂O."},
+{q:"Oxidation state of O in most compounds:",opts:["-1","-2","+2","+1"],ans:"-2",exp:"Except peroxides."},
+{q:"IUPAC name of CH₃CH₂CH₃:",opts:["Methane","Ethane","Propane","Butane"],ans:"Propane",exp:"3-carbon alkane."},
+{q:"NOT a property of metals:",opts:["Good conductor","Malleable","Brittle","Lustrous"],ans:"Brittle",exp:"Metals are ductile/malleable."},
+{q:"Hydrogen gas test:",opts:["Blue flame","Yellow flame","Squeaky pop","White smoke"],ans:"Squeaky pop",exp:"Burning splint test."},
+{q:"Formula of glucose:",opts:["C₆H₁₂O₆","C₁₂H₂₂O₁₁","CH₂O","C₂H₅OH"],ans:"C₆H₁₂O₆",exp:"MW=180 g/mol."},
+{q:"Saponification makes:",opts:["Plastic","Soap","Alcohol","Dye"],ans:"Soap",exp:"Fat+alkali→soap+glycerol."},
+{q:"Indicator turning red in acid:",opts:["Litmus","Methyl orange","Phenolphthalein","Universal"],ans:"Litmus",exp:"Red in acid, blue in alkali."},
+{q:"Law of conservation of mass:",opts:["Mass lost","Mass created","Reactant mass=product mass","Mass depends on T"],ans:"Reactant mass=product mass",exp:"Matter not created or destroyed."},
+{q:"Atomic mass of Nitrogen:",opts:["7","12","14","16"],ans:"14",exp:"Atomic number 7, mass 14."},
+{q:"Vulcanisation improves:",opts:["Glass","Rubber","Plastic","Ceramic"],ans:"Rubber",exp:"Cross-links with sulphur."},
+{q:"Greenhouse gas:",opts:["Oxygen","Nitrogen","Carbon dioxide","Argon"],ans:"Carbon dioxide",exp:"Traps heat in atmosphere."},
+{q:"Empirical formula shows:",opts:["Actual atoms","Simplest ratio","3D arrangement","Bond types"],ans:"Simplest ratio",exp:"Simplest whole-number ratio."},
+{q:"Metal extracted by electrolysis:",opts:["Iron","Copper","Aluminium","Zinc"],ans:"Aluminium",exp:"Too reactive for carbon reduction."},
+{q:"A+BC→AC+B is:",opts:["Synthesis","Decomposition","Displacement","Double displacement"],ans:"Displacement",exp:"Single displacement reaction."},
+{q:"Hydrolysis of ester produces:",opts:["Acid+alkane","Alcohol+acid","Salt+water","Ether+water"],ans:"Alcohol+acid",exp:"Ester+water→alcohol+acid."},
+{q:"Formula of sulfuric acid:",opts:["HCl","H₂SO₄","HNO₃","H₃PO₄"],ans:"H₂SO₄",exp:"Diprotic strong acid."},
+{q:"Fermentation of glucose:",opts:["Methanol+CO₂","Ethanol+CO₂","Ethanol+O₂","Ethanoic acid+H₂"],ans:"Ethanol+CO₂",exp:"C₆H₁₂O₆→2C₂H₅OH+2CO₂."},
+{q:"Greatest penetrating radiation:",opts:["Alpha","Beta","Gamma","UV"],ans:"Gamma",exp:"Penetrates cm of lead."},
+{q:"pH of 0.1M HCl:",opts:["0","1","7","13"],ans:"1",exp:"pH=-log(0.1)=1."},
+{q:"Shape of water molecule:",opts:["Linear","Trigonal planar","Bent/V-shaped","Tetrahedral"],ans:"Bent/V-shaped",exp:"104.5° bond angle."},
+{q:"Addition polymerisation requires:",opts:["Single bonds","Double bonds","Triple bonds","Ionic bonds"],ans:"Double bonds",exp:"Alkene double bonds open."},
+{q:"Galvanic cell:",opts:["Reverses electrolysis","Generates electricity","Stores electricity","Conducts heat"],ans:"Generates electricity",exp:"Chemical→electrical energy."},
+{q:"Catalyst effect on ΔH:",opts:["Increases it","Decreases it","No change","Doubles it"],ans:"No change",exp:"Only affects rate."},
+{q:"Hydrocarbons with only single C-C bonds:",opts:["Alkenes","Alkynes","Alkanes","Arenes"],ans:"Alkanes",exp:"Saturated hydrocarbons."},
+{q:"Colour of chlorine gas:",opts:["Colourless","Brown","Yellow-green","Blue"],ans:"Yellow-green",exp:"Pungent yellow-green gas."},
+{q:"Highest boiling point compound:",opts:["CH₄","C₂H₆","C₅H₁₂","C₁₀H₂₂"],ans:"C₁₀H₂₂",exp:"Larger molecules; stronger Van der Waals."},
+{q:"Molar mass of CO₂ (C=12, O=16):",opts:["28 g","44 g","32 g","56 g"],ans:"44 g",exp:"12+2×16=44 g/mol."},
+{q:"Colourless in acid, pink in alkali:",opts:["Litmus","Methyl orange","Phenolphthalein","Bromothymol blue"],ans:"Phenolphthalein",exp:"Classic endpoint indicator."},
+{q:"Natural polymer:",opts:["Nylon","Polythene","Protein","PVC"],ans:"Protein",exp:"Polymer of amino acids."},
+{q:"Thermal decomposition of CaCO₃:",opts:["Ca+CO₂","CaO+CO₂","Ca(OH)₂+CO₂","CaO+CO"],ans:"CaO+CO₂",exp:"Limestone→quicklime."},
+{q:"Valency of aluminium:",opts:["1","2","3","4"],ans:"3",exp:"Al loses 3 electrons."},
+{q:"Gas from metal carbonate+acid:",opts:["Oxygen","Hydrogen","Carbon dioxide","Nitrogen"],ans:"Carbon dioxide",exp:"CO₃²⁻+2H⁺→CO₂+H₂O."},
+{q:"Copper purified by:",opts:["Smelting","Electrolytic refining","Distillation","Crystallisation"],ans:"Electrolytic refining",exp:"Pure Cu deposited at cathode."},
+{q:"C₂H₄ belongs to:",opts:["Alkanes","Alkenes","Alkynes","Alcohols"],ans:"Alkenes",exp:"C=C double bond."},
+{q:"Bond in HF not in HCl:",opts:["Ionic","Covalent","Metallic","Hydrogen"],ans:"Hydrogen",exp:"F highly electronegative; strong H-bonding."},
+{q:"Type of reaction: AB→A+B",opts:["Synthesis","Decomposition","Displacement","Combustion"],ans:"Decomposition",exp:"One compound breaks into simpler substances."},
+]
+};
+
+// ═══════════════════════
+//  CONSTANTS
+// ═══════════════════════
+const AVATARS=['🦁','🐯','🦊','🐺','🦅','🐉','🦋','🌟','⚡','🔥','💎','🚀'];
+const SUBJS=[
+  {id:'math',label:'Mathematics',cls:'s-math',color:'#f59e0b'},
+  {id:'eng', label:'English',    cls:'s-eng', color:'#3b82f6'},
+  {id:'bio', label:'Biology',    cls:'s-bio', color:'#22c55e'},
+  {id:'phy', label:'Physics',    cls:'s-phy', color:'#a78bfa'},
+  {id:'chem',label:'Chemistry',  cls:'s-chem',color:'#f43f5e'},
+];
+const QUOTES=[
+  "Success is not final, failure is not fatal — it is the courage to continue that counts.",
+  "The secret of getting ahead is getting started.",
+  "Hard work beats talent when talent doesn't work hard.",
+  "Believe you can and you're halfway there.",
+  "Your future is created by what you do today, not tomorrow.",
+  "Push yourself because no one else is going to do it for you.",
+  "Dream big. Work hard. Stay focused.",
+  "Strive for progress, not perfection.",
+  "The expert in anything was once a beginner.",
+  "You don't have to be great to start, but you have to start to be great.",
+  "Academic excellence is not a destination — it's a daily commitment.",
+  "Every question you practise today is a mark you earn tomorrow.",
+];
+
+// BADGES DEFINITION
+const BADGES=[
+  {id:'first_exam',    icon:'🎯', name:'First Step',        desc:'Complete your first exam session',          check:p=>p.sessions>=1},
+  {id:'sessions_5',   icon:'📚', name:'Getting Serious',   desc:'Complete 5 exam sessions',                  check:p=>p.sessions>=5},
+  {id:'sessions_10',  icon:'🔟', name:'Double Digits',     desc:'Complete 10 exam sessions',                 check:p=>p.sessions>=10},
+  {id:'sessions_25',  icon:'🏃', name:'Marathon Learner',  desc:'Complete 25 exam sessions',                 check:p=>p.sessions>=25},
+  {id:'score_70',     icon:'⭐', name:'Solid Performance', desc:'Score 70% or above in any session',         check:p=>p.history?.some(h=>h.pct>=70)},
+  {id:'score_90',     icon:'🌟', name:'Excellence',        desc:'Score 90% or above in any session',         check:p=>p.history?.some(h=>h.pct>=90)},
+  {id:'perfect',      icon:'💯', name:'Perfect Score',     desc:'Achieve 100% in any exam session',          check:p=>p.history?.some(h=>h.pct===100)},
+  {id:'streak_3',     icon:'🔥', name:'On Fire',           desc:'Study 3 days in a row',                     check:p=>checkStreak(p,3)},
+  {id:'streak_7',     icon:'🌙', name:'Week Warrior',      desc:'Study 7 consecutive days',                  check:p=>checkStreak(p,7)},
+  {id:'consecutive_90',icon:'🚀',name:'Unstoppable',       desc:'Score 90%+ five times in a row',            check:p=>checkConsecutive90(p,5)},
+  {id:'speed_ace',    icon:'⚡', name:'Speed Ace',         desc:'Finish an exam in under 30 mins with 80%+', check:p=>p.history?.some(h=>h.time<1800&&h.pct>=80)},
+  {id:'subject_100',  icon:'🎖️', name:'Subject Master',   desc:'Score 100% in any single subject',          check:p=>p.history?.some(h=>Object.values(h.subj||{}).some(s=>s.pct===100&&s.total>0))},
+  {id:'comeback',     icon:'💪', name:'The Comeback',      desc:'Improve your score by 20+ points in a row', check:p=>checkComeback(p)},
+  {id:'consistent',   icon:'📅', name:'Consistent Grinder',desc:'Complete at least one session every day for 5 days',check:p=>checkStreak(p,5)},
+];
+
+function checkStreak(p,n){
+  if(!p.history||p.history.length<n)return false;
+  const dates=[...new Set(p.history.map(h=>h.date.substring(0,10)))].sort();
+  if(dates.length<n)return false;
+  let streak=1;
+  for(let i=dates.length-1;i>0;i--){
+    const diff=(new Date(dates[i])-new Date(dates[i-1]))/86400000;
+    if(diff===1)streak++;else streak=1;
+    if(streak>=n)return true;
+  }
+  return streak>=n;
+}
+function checkConsecutive90(p,n){
+  if(!p.history||p.history.length<n)return false;
+  let count=0;
+  for(let i=p.history.length-1;i>=0;i--){
+    if(p.history[i].pct>=90)count++;else count=0;
+    if(count>=n)return true;
+  }
+  return false;
+}
+function checkComeback(p){
+  if(!p.history||p.history.length<2)return false;
+  for(let i=1;i<p.history.length;i++){
+    if(p.history[i].pct-p.history[i-1].pct>=20)return true;
+  }
+  return false;
+}
+
+const S={
+  get:(k)=>{try{return JSON.parse(localStorage.getItem(k));}catch{return null;}},
+  set:(k,v)=>{try{localStorage.setItem(k,JSON.stringify(v));}catch{}},
+};
+
+// ═══════════════════════
+//  CONFIG STATE
+// ═══════════════════════
+let cfgSubjOrder=[...SUBJS];
+let cfgSubjEnabled={math:true,eng:true,bio:true,phy:true,chem:true};
+let cfgSubjQCount={math:50,eng:50,bio:50,phy:50,chem:50};
+let cfgArrangement='random';
+let dragSrcIdx=null;
+
+// ═══════════════════════
+//  APP
+// ═══════════════════════
+const EE={
+  currentProfile:null,
+  selectedProfileIdx:null,
+  cpAvatarIdx:0,
+  session:{},
+  calcExpr:'',calcResult:false,
+  revCards:[],
+  pinBuffer:'',
+  pinAttempts:0,
+  lastResultData:null,
+
+  show(id){
+    document.querySelectorAll('.screen').forEach(s=>s.classList.remove('active'));
+    const el=document.getElementById(id);
+    if(el){el.classList.add('active');el.scrollTop=0;}
+  },
+  showMsg(id,msg,type,dur=0){
+    const el=document.getElementById(id);
+    if(!el)return;
+    el.textContent=msg;el.className='msg-box '+type;el.style.display='block';
+    if(dur)setTimeout(()=>el.style.display='none',dur);
+  },
+
+  // ── PROFILES ──
+  getProfiles(){return S.get('ee_profiles')||[];},
+  saveProfiles(p){S.set('ee_profiles',p);},
+
+  goToProfilesScreen(){
+    this.currentProfile=null;this.selectedProfileIdx=null;this.pinAttempts=0;
+    const profiles=this.getProfiles();
+    const grid=document.getElementById('profilesGrid');
+    grid.innerHTML='';
+    profiles.forEach((p,i)=>{
+      const d=document.createElement('div');
+      d.className='profile-slot';
+      const avg=p.totalQ>0?Math.round((p.totalC/p.totalQ)*100):0;
+      d.innerHTML=`<button class="ps-delete" onclick="event.stopPropagation();EE.deleteProfileAt(${i})">✕</button>
+        <div class="ps-avatar">${AVATARS[p.avatarIdx||0]}</div>
+        <div class="ps-name">${p.name}</div>
+        <div class="ps-stats">${p.sessions||0} sessions · ${avg}% avg</div>`;
+      d.onclick=()=>this.selectProfile(i);
+      grid.appendChild(d);
+    });
+    const addBtn=document.getElementById('addProfileBtn');
+    if(addBtn)addBtn.style.display=profiles.length>=4?'none':'block';
+    this.show('profileSelect');
+  },
+
+  selectProfile(idx){
+    const p=this.getProfiles()[idx];
+    this.selectedProfileIdx=idx;
+    this.pinAttempts=0;
+    this.pinBuffer='';
+    document.getElementById('pinAvatar').textContent=AVATARS[p.avatarIdx||0];
+    document.getElementById('pinName').textContent=`Hey, ${p.name}!`;
+    document.getElementById('pinMsg').style.display='none';
+    document.getElementById('forgotPinBtn').classList.remove('show');
+    this.updatePinDots();
+    this.show('pinLogin');
+  },
+
+  deleteProfileAt(idx){
+    if(!confirm('Delete this profile? All data will be lost.'))return;
+    const profiles=this.getProfiles();
+    profiles.splice(idx,1);
+    this.saveProfiles(profiles);
+    this.goToProfilesScreen();
+  },
+
+  showCreateProfile(){
+    this.cpAvatarIdx=0;
+    document.getElementById('cpName').value='';
+    document.getElementById('cpSecQ').value='';
+    document.getElementById('cpSecA').value='';
+    ['cp0','cp1','cp2','cp3'].forEach(id=>document.getElementById(id).value='');
+    document.getElementById('cpMsg').style.display='none';
+    const grid=document.getElementById('cpAvatarGrid');
+    grid.innerHTML=AVATARS.map((a,i)=>`<button class="av-btn ${i===0?'active':''}" onclick="EE.pickCPAvatar(${i})">${a}</button>`).join('');
+    this.show('createProfile');
+  },
+
+  pickCPAvatar(i){
+    this.cpAvatarIdx=i;
+    document.querySelectorAll('.av-btn').forEach((b,j)=>b.classList.toggle('active',j===i));
+  },
+
+  cpPinInput(i){
+    const el=document.getElementById(`cp${i}`);
+    if(el.value&&i<3)document.getElementById(`cp${i+1}`).focus();
+  },
+
+  createProfile(){
+    const name=document.getElementById('cpName').value.trim();
+    const pin=['cp0','cp1','cp2','cp3'].map(id=>document.getElementById(id).value).join('');
+    const secQ=document.getElementById('cpSecQ').value;
+    const secA=document.getElementById('cpSecA').value.trim().toLowerCase();
+    if(!name){this.showMsg('cpMsg','Please enter your name.','error');return;}
+    if(pin.length<4||!/^\d{4}$/.test(pin)){this.showMsg('cpMsg','Enter all 4 PIN digits.','error');return;}
+    if(!secQ){this.showMsg('cpMsg','Please select a security question.','error');return;}
+    if(!secA){this.showMsg('cpMsg','Please provide your security answer.','error');return;}
+    const profiles=this.getProfiles();
+    if(profiles.length>=4){this.showMsg('cpMsg','Maximum 4 profiles.','error');return;}
+    const profile={name,pin,avatarIdx:this.cpAvatarIdx,secQ,secA,joinDate:new Date().toISOString(),sessions:0,totalC:0,totalQ:0,bestPct:0,history:[],badges:[],isNew:true,streak:0,lastSessionDate:null};
+    profiles.push(profile);
+    this.saveProfiles(profiles);
+    this.selectedProfileIdx=profiles.length-1;
+    this.currentProfile=profile;
+    this.show('welcome');
+  },
+
+  // ── PIN ──
+  pinKey(k){
+    if(this.pinBuffer.length>=4)return;
+    this.pinBuffer+=k;
+    this.updatePinDots();
+    if(this.pinBuffer.length===4)setTimeout(()=>this.checkPin(),200);
+  },
+  pinDel(){this.pinBuffer=this.pinBuffer.slice(0,-1);this.updatePinDots();},
+  updatePinDots(){for(let i=0;i<4;i++)document.getElementById(`pd${i}`)?.classList.toggle('filled',i<this.pinBuffer.length);},
+
+  checkPin(){
+    const profiles=this.getProfiles();
+    const p=profiles[this.selectedProfileIdx];
+    if(this.pinBuffer===p.pin){
+      this.currentProfile=p;
+      this.pinAttempts=0;
+      document.getElementById('pinMsg').style.display='none';
+      document.getElementById('forgotPinBtn').classList.remove('show');
+      if(p.isNew){p.isNew=false;this.saveCurrentProfile();this.show('welcome');}
+      else this.toDashboard();
+    } else {
+      this.pinAttempts++;
+      const numpad=document.getElementById('pinNumpad');
+      numpad.classList.add('pin-error');
+      setTimeout(()=>numpad.classList.remove('pin-error'),300);
+      this.showMsg('pinMsg',`Incorrect PIN. Attempt ${this.pinAttempts}/2.`,'error');
+      if(this.pinAttempts>=2){
+        document.getElementById('forgotPinBtn').classList.add('show');
+      }
+      this.pinBuffer='';this.updatePinDots();
+    }
+  },
+
+  showForgotPin(){
+    const profiles=this.getProfiles();
+    const p=profiles[this.selectedProfileIdx];
+    document.getElementById('fpQuestion').textContent=p.secQ||'No security question set.';
+    document.getElementById('fpAnswer').value='';
+    ['np0','np1','np2','np3'].forEach(id=>{const el=document.getElementById(id);if(el)el.value='';});
+    document.getElementById('fpMsg').style.display='none';
+    this.show('forgotPin');
+  },
+
+  npInput(i){
+    const el=document.getElementById(`np${i}`);
+    if(el.value&&i<3)document.getElementById(`np${i+1}`).focus();
+  },
+
+  resetPin(){
+    const profiles=this.getProfiles();
+    const p=profiles[this.selectedProfileIdx];
+    const answer=document.getElementById('fpAnswer').value.trim().toLowerCase();
+    const newPin=['np0','np1','np2','np3'].map(id=>document.getElementById(id).value).join('');
+    if(answer!==p.secA){this.showMsg('fpMsg','Incorrect answer. Try again.','error');return;}
+    if(newPin.length<4||!/^\d{4}$/.test(newPin)){this.showMsg('fpMsg','Enter a valid 4-digit PIN.','error');return;}
+    p.pin=newPin;
+    profiles[this.selectedProfileIdx]=p;
+    this.saveProfiles(profiles);
+    this.showMsg('fpMsg','PIN reset successfully! ✅','success');
+    setTimeout(()=>{this.pinAttempts=0;this.pinBuffer='';this.updatePinDots();this.show('pinLogin');},1500);
+  },
+
+  saveCurrentProfile(){
+    const profiles=this.getProfiles();
+    profiles[this.selectedProfileIdx]={...this.currentProfile};
+    this.saveProfiles(profiles);
+  },
+
+  showGuide(){this.show('guide');},
+  toDashboard(){this.show('dashboard');this.renderDashboard();},
+
+  // ── DASHBOARD ──
+  renderDashboard(){
+    const p=this.currentProfile;if(!p)return;
+    const avg=p.totalQ>0?Math.round((p.totalC/p.totalQ)*100):0;
+    document.getElementById('navAvatar').textContent=AVATARS[p.avatarIdx||0];
+    document.getElementById('dashGreeting').textContent=`Hey, ${p.name}! 👋`;
+    document.getElementById('dashQuote').textContent=QUOTES[Math.floor(Math.random()*QUOTES.length)];
+    document.getElementById('dSessions').textContent=p.sessions||0;
+    document.getElementById('dAvg').textContent=avg+'%';
+    document.getElementById('dBest').textContent=(p.bestPct||0)+'%';
+    this.renderHistory();this.renderLeaderboard();this.renderWeakAreas();this.renderBadges();
+  },
+
+  showDashTab(tab){
+    document.querySelectorAll('.dash-tab-btn').forEach(b=>b.classList.remove('active'));
+    document.querySelector(`.dash-tab-btn[data-tab="${tab}"]`)?.classList.add('active');
+    document.querySelectorAll('.dash-tab').forEach(t=>t.classList.remove('active'));
+    document.getElementById(`tab-${tab}`)?.classList.add('active');
+  },
+
+  renderHistory(){
+    const p=this.currentProfile;
+    const wrap=document.getElementById('historyCards');
+    if(!p.history?.length){wrap.innerHTML='<div class="empty-msg">No sessions yet. Start your first exam! 🚀</div>';return;}
+    wrap.innerHTML=[...p.history].reverse().map(s=>`
+      <div class="hist-card">
+        <div class="hc-row">
+          <span class="hc-date">📅 ${new Date(s.date).toLocaleDateString('en-GB',{day:'2-digit',month:'short',year:'numeric'})} · ⏱ ${Math.floor(s.time/60)}m ${s.time%60}s</span>
+          <span class="hc-score" style="color:${s.pct>=70?'#22c55e':s.pct>=50?'#f0c040':'#ef4444'}">${s.correct}/${s.total} (${s.pct}%)</span>
+        </div>
+        <div class="hc-bars">${SUBJS.filter(sub=>s.subj?.[sub.id]?.total>0).map(sub=>`
+          <div class="hcb">
+            <div class="hcb-lbl" style="color:${sub.color}">${sub.label.substring(0,3).toUpperCase()}</div>
+            <div class="hcb-bar"><div style="width:${s.subj[sub.id].pct}%;background:${sub.color};height:100%;border-radius:999px"></div></div>
+            <div class="hcb-val">${s.subj[sub.id].pct}%</div>
+          </div>`).join('')}
+        </div>
+      </div>`).join('');
+  },
+
+  renderLeaderboard(){
+    const p=this.currentProfile;
+    const wrap=document.getElementById('lbList');
+    if(!p.history?.length){wrap.innerHTML='<div class="empty-msg">Complete an exam to appear here! 🏆</div>';return;}
+    wrap.innerHTML=[...p.history].sort((a,b)=>b.pct-a.pct).slice(0,10).map((s,i)=>{
+      const medal=i===0?'🥇':i===1?'🥈':i===2?'🥉':`#${i+1}`;
+      return`<div class="lb-row ${i<3?'lb-top':''}">
+        <span class="lb-rank">${medal}</span>
+        <div class="lb-info">
+          <div style="font-weight:700;font-size:.86rem">${s.correct}/${s.total} correct</div>
+          <div class="lb-date">${new Date(s.date).toLocaleDateString('en-GB',{day:'2-digit',month:'short',year:'numeric'})} · ${Math.floor(s.time/60)}m ${s.time%60}s</div>
+        </div>
+        <span class="lb-score">${s.pct}%</span>
+      </div>`;
+    }).join('');
+  },
+
+  renderWeakAreas(){
+    const p=this.currentProfile;
+    const wrap=document.getElementById('weakAreasList');
+    if(!p.history||p.history.length<2){wrap.innerHTML='<div class="empty-msg">Complete at least 2 sessions to see weak areas.</div>';return;}
+    const avg={};
+    SUBJS.forEach(s=>avg[s.id]={t:0,c:0});
+    p.history.forEach(h=>SUBJS.forEach(s=>{if(h.subj?.[s.id]?.total>0){avg[s.id].t+=h.subj[s.id].pct;avg[s.id].c++;}}));
+    const sorted=SUBJS.filter(s=>avg[s.id].c>0).map(s=>({...s,a:Math.round(avg[s.id].t/avg[s.id].c)})).sort((a,b)=>a.a-b.a);
+    wrap.innerHTML=`<div style="font-size:.76rem;color:var(--mu);margin-bottom:.7rem">Based on ${p.history.length} sessions:</div>`+
+    sorted.map(s=>`
+      <div class="hist-card" style="margin-bottom:.55rem">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:.45rem">
+          <span class="subj-tag ${s.cls}">${s.label.toUpperCase()}</span>
+          <span style="font-weight:800;color:${s.a>=70?'#22c55e':s.a>=50?'#f0c040':'#ef4444'}">${s.a}%</span>
+        </div>
+        <div class="hcb-bar" style="height:5px"><div style="width:${s.a}%;background:${s.color};height:100%;border-radius:999px"></div></div>
+        <div style="font-size:.7rem;color:var(--mu);margin-top:.28rem">${s.a<50?'⚠️ Urgent attention needed':s.a<70?'📈 Room to improve':'✅ Keep it up'}</div>
+      </div>`).join('');
+  },
+
+  renderBadges(){
+    const p=this.currentProfile;
+    const wrap=document.getElementById('badgesGrid');
+    const earned=p.badges||[];
+    wrap.innerHTML=BADGES.map(b=>{
+      const isEarned=earned.includes(b.id);
+      return`<div class="badge-card ${isEarned?'earned':'locked'}">
+        ${isEarned?'<div class="badge-earned-mark">✓</div>':''}
+        <span class="badge-icon">${b.icon}</span>
+        <div class="badge-name">${b.name}</div>
+        <div class="badge-desc">${b.desc}</div>
+      </div>`;
+    }).join('');
+  },
+
+  checkAndAwardBadges(){
+    const p=this.currentProfile;
+    if(!p.badges)p.badges=[];
+    const newBadges=[];
+    BADGES.forEach(b=>{
+      if(!p.badges.includes(b.id)&&b.check(p)){
+        p.badges.push(b.id);
+        newBadges.push(b);
+      }
+    });
+    if(newBadges.length>0){
+      this.saveCurrentProfile();
+      this.showBadgePopup(newBadges[0]);
+    }
+  },
+
+  showBadgePopup(badge){
+    document.getElementById('bpIcon').textContent=badge.icon;
+    document.getElementById('bpName').textContent=badge.name;
+    document.getElementById('bpDesc').textContent=badge.desc;
+    document.getElementById('badgePopup').classList.add('show');
+  },
+
+  closeBadgePopup(){document.getElementById('badgePopup').classList.remove('show');},
+
+  // ── CONFIG ──
+  showConfig(){
+    cfgSubjOrder=[...SUBJS];
+    cfgSubjEnabled={math:true,eng:true,bio:true,phy:true,chem:true};
+    cfgSubjQCount={math:50,eng:50,bio:50,phy:50,chem:50};
+    cfgArrangement='random';
+    document.getElementById('cfgTime').value=90;
+    this.renderCfgToggles();
+    this.updateCfgSummary();
+    document.getElementById('configModal').classList.add('show');
+  },
+
+  resetConfig(){
+    cfgSubjOrder=[...SUBJS];
+    cfgSubjEnabled={math:true,eng:true,bio:true,phy:true,chem:true};
+    cfgSubjQCount={math:50,eng:50,bio:50,phy:50,chem:50};
+    cfgArrangement='random';
+    document.getElementById('cfgTime').value=90;
+    this.setArr('random');
+    this.renderCfgToggles();this.updateCfgSummary();
+  },
+
+  setArr(type){
+    cfgArrangement=type;
+    document.getElementById('arrRandom').classList.toggle('selected',type==='random');
+    document.getElementById('arrSeq').classList.toggle('selected',type==='sequential');
+    this.updateCfgSummary();
+  },
+
+  renderCfgToggles(){
+    const wrap=document.getElementById('subjToggles');wrap.innerHTML='';
+    cfgSubjOrder.forEach((s,i)=>{
+      const row=document.createElement('div');
+      row.className='subj-toggle-row'+(cfgSubjEnabled[s.id]?'':' disabled');
+      row.dataset.idx=i;row.draggable=true;
+      row.innerHTML=`<span class="drag-handle">⠿</span>
+        <span class="subj-tag ${s.cls}" style="flex-shrink:0">${s.label}</span>
+        <span class="subj-toggle-name"></span>
+        <input class="subj-q-input" type="number" min="1" max="${QB[s.id].length}" value="${cfgSubjQCount[s.id]}"
+          onchange="EE.setCfgQ('${s.id}',this.value)" ${cfgSubjEnabled[s.id]?'':'disabled'}/>
+        <span style="font-size:.7rem;color:var(--mu);flex-shrink:0">Qs</span>
+        <button class="toggle-switch ${cfgSubjEnabled[s.id]?'on':''}" onclick="EE.toggleSubj('${s.id}')"></button>`;
+      row.addEventListener('dragstart',e=>{dragSrcIdx=i;row.classList.add('dragging');e.dataTransfer.effectAllowed='move';});
+      row.addEventListener('dragend',()=>{row.classList.remove('dragging');document.querySelectorAll('.subj-toggle-row').forEach(r=>r.classList.remove('drag-over'));});
+      row.addEventListener('dragover',e=>{e.preventDefault();row.classList.add('drag-over');});
+      row.addEventListener('dragleave',()=>row.classList.remove('drag-over'));
+      row.addEventListener('drop',e=>{
+        e.preventDefault();row.classList.remove('drag-over');
+        if(dragSrcIdx===null||dragSrcIdx===i)return;
+        const moved=cfgSubjOrder.splice(dragSrcIdx,1)[0];
+        cfgSubjOrder.splice(i,0,moved);dragSrcIdx=null;
+        this.renderCfgToggles();this.updateCfgSummary();
+      });
+      wrap.appendChild(row);
+    });
+    document.getElementById('cfgTime').onchange=()=>this.updateCfgSummary();
+  },
+
+  toggleSubj(id){cfgSubjEnabled[id]=!cfgSubjEnabled[id];this.renderCfgToggles();this.updateCfgSummary();},
+  setCfgQ(id,val){cfgSubjQCount[id]=Math.max(1,Math.min(QB[id].length,parseInt(val)||1));this.updateCfgSummary();},
+
+  updateCfgSummary(){
+    const en=cfgSubjOrder.filter(s=>cfgSubjEnabled[s.id]);
+    const total=en.reduce((a,s)=>a+cfgSubjQCount[s.id],0);
+    const t=parseInt(document.getElementById('cfgTime')?.value)||90;
+    document.getElementById('cfgSummary').innerHTML=
+      `<strong>📝 ${total} questions</strong> · <strong>⏱ ${t} mins</strong><br>
+       <strong>📚</strong> ${en.map(s=>s.label).join(', ')||'None'}<br>
+       <strong>🔀</strong> ${cfgArrangement==='sequential'?'By Subject':'Random Mix'}`;
+  },
+
+  getConfig(){
+    const en=cfgSubjOrder.filter(s=>cfgSubjEnabled[s.id]);
+    if(!en.length){alert('Please enable at least one subject.');return null;}
+    return{subjects:en,qCounts:{...cfgSubjQCount},arrangement:cfgArrangement,timeMinutes:Math.max(5,Math.min(300,parseInt(document.getElementById('cfgTime').value)||90))};
+  },
+
+  // ── SESSION ──
+  shuffle(a){const b=[...a];for(let i=b.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[b[i],b[j]]=[b[j],b[i]];}return b;},
+
+  startSession(config){
+    this.hideModals();
+    if(!config)config={subjects:SUBJS,qCounts:{math:50,eng:50,bio:50,phy:50,chem:50},arrangement:'random',timeMinutes:90};
+    let qs=[];
+    config.subjects.forEach(s=>{
+      const n=Math.min(config.qCounts[s.id]||50,QB[s.id].length);
+      this.shuffle(QB[s.id]).slice(0,n).forEach(q=>qs.push({...q,subject:s.id,subjLabel:s.label,subjCls:s.cls,subjColor:s.color}));
+    });
+    if(config.arrangement==='random')qs=this.shuffle(qs);
+    qs.forEach((q,i)=>q.gi=i);
+    this.session={questions:qs,answers:{},flags:{},currentIdx:0,secondsLeft:config.timeMinutes*60,timerInterval:null,paused:false,startTime:Date.now()};
+    this.buildNavDD();this.buildPalette();this.renderQ();this.startTimer();this.show('quiz');
+  },
+
+  buildNavDD(){
+    const menu=document.getElementById('navDDMenu');menu.innerHTML='';
+    const seen=[];
+    this.session.questions.forEach(q=>{if(!seen.find(s=>s.id===q.subject))seen.push({id:q.subject,label:q.subjLabel,cls:q.subjCls});});
+    seen.forEach(s=>{
+      const subjQs=this.session.questions.filter(q=>q.subject===s.id);
+      const row=document.createElement('div');row.className='dd-subj';
+      row.innerHTML=`<span class="subj-tag ${s.cls}">${s.label}</span><span style="font-size:.68rem">▶</span>`;
+      const panel=document.createElement('div');panel.className='dd-panel';
+      subjQs.forEach(q=>{
+        const b=document.createElement('button');
+        b.className='dd-qbtn';b.id=`ddq-${q.gi}`;b.textContent=q.gi+1;
+        b.onclick=()=>{this.session.currentIdx=q.gi;this.renderQ();this.closeDD();};
+        panel.appendChild(b);
+      });
+      row.onclick=()=>{const open=panel.classList.contains('open');menu.querySelectorAll('.dd-panel').forEach(p=>p.classList.remove('open'));if(!open)panel.classList.add('open');};
+      menu.appendChild(row);menu.appendChild(panel);
+    });
+  },
+
+  toggleNavDD(){
+    const m=document.getElementById('navDDMenu'),b=document.getElementById('navDDBtn');
+    const open=m.style.display==='block';this.closeDD();
+    if(!open){m.style.display='block';b.classList.add('open');}
+  },
+  closeDD(){document.getElementById('navDDMenu').style.display='none';document.getElementById('navDDBtn').classList.remove('open');},
+
+  buildPalette(){
+    const wrap=document.getElementById('palette');wrap.innerHTML='';
+    this.session.questions.forEach((q,i)=>{
+      const b=document.createElement('button');
+      b.className='pal-btn';b.id=`pal-${i}`;b.textContent=i+1;
+      b.onclick=()=>{this.session.currentIdx=i;this.renderQ();};
+      wrap.appendChild(b);
+    });
+  },
+  togglePalette(){document.getElementById('palettePanel').classList.toggle('show');},
+
+  updatePalette(){
+    this.session.questions.forEach((q,i)=>{
+      const b=document.getElementById(`pal-${i}`);if(!b)return;
+      b.className='pal-btn';
+      if(this.session.answers[i]!==undefined)b.classList.add('answered');
+      if(this.session.flags[i])b.classList.add('flagged');
+      if(this.session.answers[i]===undefined&&i<this.session.currentIdx)b.classList.add('skipped-p');
+      if(i===this.session.currentIdx)b.classList.add('current');
+    });
+    this.session.questions.forEach((q,i)=>{
+      const b=document.getElementById(`ddq-${i}`);if(!b)return;
+      b.className='dd-qbtn';
+      if(this.session.answers[i]!==undefined)b.classList.add('answered');
+      if(this.session.flags[i])b.classList.add('flagged');
+      if(i===this.session.currentIdx)b.classList.add('current');
+    });
+  },
+
+  renderQ(){
+    const q=this.session.questions[this.session.currentIdx];
+    const total=this.session.questions.length;
+    document.getElementById('qNum').textContent=`Q${this.session.currentIdx+1}`;
+    document.getElementById('qSubjBadge').className=`q-subj ${q.subjCls}`;
+    document.getElementById('qSubjBadge').textContent=q.subjLabel.toUpperCase();
+    document.getElementById('qText').textContent=q.q;
+    const flagged=!!this.session.flags[this.session.currentIdx];
+    const fb=document.getElementById('flagBtn');
+    fb.className='flag-btn'+(flagged?' flagged':'');fb.textContent=flagged?'🚩 Flagged':'🚩 Flag';
+    const opts=document.getElementById('optsContainer');opts.innerHTML='';
+    q.opts.forEach((opt,i)=>{
+      const btn=document.createElement('button');
+      btn.className='opt-btn'+(this.session.answers[this.session.currentIdx]===opt?' selected':'');
+      btn.innerHTML=`<span class="opt-letter">${'ABCD'[i]}</span><span>${opt}</span>`;
+      btn.onclick=()=>this.selectAnswer(opt);
+      opts.appendChild(btn);
+    });
+    document.getElementById('progText').textContent=`${this.session.currentIdx+1}/${total}`;
+    document.getElementById('qProgBar').style.width=`${((this.session.currentIdx+1)/total)*100}%`;
+    document.getElementById('prevBtn').disabled=this.session.currentIdx===0;
+    document.getElementById('nextBtn').disabled=this.session.currentIdx===total-1;
+    document.getElementById('flagCount').textContent=Object.keys(this.session.flags).length;
+    this.updatePalette();
+  },
+
+  selectAnswer(opt){this.session.answers[this.session.currentIdx]=opt;this.renderQ();},
+  navigate(dir){this.session.currentIdx=Math.max(0,Math.min(this.session.questions.length-1,this.session.currentIdx+dir));this.renderQ();},
+
+  startTimer(){
+    clearInterval(this.session.timerInterval);
+    this.session.timerInterval=setInterval(()=>{
+      if(this.session.paused)return;
+      this.session.secondsLeft--;this.updateTimer();
+      if(this.session.secondsLeft<=0){clearInterval(this.session.timerInterval);this.finishExam();}
+    },1000);
+    this.updateTimer();
+  },
+  updateTimer(){
+    const m=Math.floor(this.session.secondsLeft/60).toString().padStart(2,'0');
+    const s=(this.session.secondsLeft%60).toString().padStart(2,'0');
+    document.getElementById('timerDisp').textContent=`${m}:${s}`;
+    const box=document.getElementById('timerBox');
+    box.className='timer-box'+(this.session.paused?' paused':this.session.secondsLeft<=300?' warn':'');
+  },
+  togglePause(){
+    this.session.paused=!this.session.paused;this.updateTimer();
+    document.getElementById('pauseOverlay').classList.toggle('show',this.session.paused);
+  },
+
+  toggleFlag(){
+    if(this.session.flags[this.session.currentIdx])delete this.session.flags[this.session.currentIdx];
+    else this.session.flags[this.session.currentIdx]=true;
+    this.renderQ();this.renderFlagPanel();
+  },
+  toggleFlagPanel(){document.getElementById('flagPanel').classList.toggle('show');this.renderFlagPanel();},
+  renderFlagPanel(){
+    const list=document.getElementById('flagList');
+    const idxs=Object.keys(this.session.flags).map(Number).sort((a,b)=>a-b);
+    if(!idxs.length){list.innerHTML='<div class="empty-msg">No flagged questions.</div>';return;}
+    list.innerHTML='';
+    idxs.forEach(i=>{
+      const q=this.session.questions[i];
+      const d=document.createElement('div');d.className='flag-item';
+      d.innerHTML=`<div class="fi-meta">Q${i+1} · ${q.subjLabel}</div><div class="fi-q">${q.q.substring(0,60)}…</div>`;
+      d.onclick=()=>{this.session.currentIdx=i;this.renderQ();document.getElementById('flagPanel').classList.remove('show');};
+      list.appendChild(d);
+    });
+  },
+
+  showEndModal(){
+    const skipped=this.session.questions.filter((_,i)=>this.session.answers[i]===undefined);
+    if(!this.session.paused)this.togglePause();
+    if(skipped.length>0){document.getElementById('skipNum').textContent=skipped.length;document.getElementById('skipModal').classList.add('show');}
+    else document.getElementById('endModal').classList.add('show');
+  },
+  reviewSkipped(){
+    document.getElementById('skipModal').classList.remove('show');
+    if(this.session.paused)this.togglePause();
+    const skipped=this.session.questions.map((_,i)=>i).filter(i=>this.session.answers[i]===undefined);
+    if(skipped.length){this.session.currentIdx=skipped[0];this.renderQ();}
+    document.getElementById('palettePanel').classList.add('show');
+  },
+  hideModals(){
+    ['endModal','skipModal','configModal','shareModal'].forEach(id=>document.getElementById(id)?.classList.remove('show'));
+    try{if(this.session.paused)this.togglePause();}catch(e){}
+  },
+
+  finishExam(){
+    clearInterval(this.session.timerInterval);
+    this.session.paused=false;
+    document.getElementById('pauseOverlay').classList.remove('show');
+    ['endModal','skipModal','flagPanel','palettePanel','calcFloat'].forEach(id=>{const el=document.getElementById(id);if(el)el.classList.remove('show');});
+    const timeTaken=Math.round((Date.now()-this.session.startTime)/1000);
+    let correct=0;
+    const subjData={};
+    SUBJS.forEach(s=>{subjData[s.id]={correct:0,total:0,pct:0};});
+    this.session.questions.forEach((q,i)=>{
+      subjData[q.subject].total++;
+      if(this.session.answers[i]===q.ans){correct++;subjData[q.subject].correct++;}
+    });
+    SUBJS.forEach(s=>{const d=subjData[s.id];d.pct=d.total>0?Math.round((d.correct/d.total)*100):0;});
+    const total=this.session.questions.length,pct=Math.round((correct/total)*100);
+    const record={date:new Date().toISOString(),correct,total,pct,time:timeTaken,subj:subjData,flags:Object.keys(this.session.flags).length};
+    if(!this.currentProfile.history)this.currentProfile.history=[];
+    this.currentProfile.history.push(record);
+    if(this.currentProfile.history.length>50)this.currentProfile.history.shift();
+    this.currentProfile.sessions=(this.currentProfile.sessions||0)+1;
+    this.currentProfile.totalC=(this.currentProfile.totalC||0)+correct;
+    this.currentProfile.totalQ=(this.currentProfile.totalQ||0)+total;
+    this.currentProfile.bestPct=Math.max(this.currentProfile.bestPct||0,pct);
+    this.saveCurrentProfile();
+    this.lastResultData={correct,total,pct,timeTaken,subjData};
+    this.checkAndAwardBadges();
+    this.buildResults(correct,total,pct,timeTaken,subjData);
+    this.show('results');
+    document.getElementById('results').scrollTop=0;
+  },
+
+  buildResults(correct,total,pct,timeTaken,subjData){
+    const color=pct>=70?'#22c55e':pct>=50?'#f0c040':'#ef4444';
+    document.getElementById('scoreCircle').style.strokeDashoffset=314.2*(1-pct/100);
+    document.getElementById('scoreCircle').style.stroke=color;
+    document.getElementById('totalScoreNum').innerHTML=`${correct}<span>/${total}</span>`;
+    const wrong=this.session.questions.filter((_,i)=>this.session.answers[i]!==undefined&&this.session.answers[i]!==this.session.questions[i].ans).length;
+    const skipped=total-Object.keys(this.session.answers).length;
+    const mm=Math.floor(timeTaken/60),ss=timeTaken%60;
+    document.getElementById('statsGrid').innerHTML=`
+      <div class="stat-card"><div class="sc-val" style="color:#22c55e">${correct}</div><div class="sc-lab">CORRECT</div></div>
+      <div class="stat-card"><div class="sc-val" style="color:#ef4444">${wrong}</div><div class="sc-lab">WRONG</div></div>
+      <div class="stat-card"><div class="sc-val" style="color:#6b7280">${skipped}</div><div class="sc-lab">SKIPPED</div></div>
+      <div class="stat-card"><div class="sc-val" style="color:${color}">${pct}%</div><div class="sc-lab">SCORE</div></div>
+      <div class="stat-card"><div class="sc-val">${mm}m ${ss}s</div><div class="sc-lab">TIME</div></div>
+      <div class="stat-card"><div class="sc-val">${Object.keys(this.session.flags).length}</div><div class="sc-lab">FLAGGED</div></div>`;
+    document.getElementById('subjBreakdown').innerHTML=SUBJS.filter(s=>subjData[s.id].total>0).map(s=>{
+      const d=subjData[s.id];
+      return`<div class="subj-card"><div class="sn ${s.cls}">${s.label.toUpperCase()}</div>
+      <div class="subj-bar-wrap"><div style="height:100%;width:${d.pct}%;background:${s.color};border-radius:999px;transition:width .8s"></div></div>
+      <div class="sv">${d.correct}/${d.total} · ${d.pct}%</div></div>`;
+    }).join('');
+    this.revCards=this.session.questions.map((q,i)=>({q,i,userAns:this.session.answers[i],isCorrect:this.session.answers[i]===q.ans,isSkipped:this.session.answers[i]===undefined,isFlagged:!!this.session.flags[i],status:this.session.answers[i]===undefined?'skipped':this.session.answers[i]===q.ans?'correct':'wrong'}));
+    this.filterRev('all',document.querySelector('.filter-btn'));
+  },
+
+  filterRev(f,btn){
+    document.querySelectorAll('.filter-btn').forEach(b=>b.classList.remove('active'));
+    btn?.classList.add('active');
+    const list=document.getElementById('reviewList');
+    let shown=this.revCards;
+    if(f==='correct')shown=this.revCards.filter(c=>c.isCorrect);
+    else if(f==='wrong')shown=this.revCards.filter(c=>!c.isCorrect&&!c.isSkipped);
+    else if(f==='skipped')shown=this.revCards.filter(c=>c.isSkipped);
+    else if(f==='flagged')shown=this.revCards.filter(c=>c.isFlagged);
+    if(!shown.length){list.innerHTML='<div class="empty-msg">Nothing in this category.</div>';return;}
+    list.innerHTML=shown.map(({q,i,userAns,isCorrect,isSkipped,status,isFlagged})=>`
+      <div class="rev-card ${status}">
+        <div class="rev-q-meta">
+          <span style="font-family:'JetBrains Mono',monospace;font-size:.7rem;color:var(--mu)">Q${i+1}</span>
+          <span class="subj-tag ${q.subjCls}">${q.subjLabel.toUpperCase()}</span>
+          <span class="rev-status ${status}">${status.toUpperCase()}</span>
+          ${isFlagged?'<span>🚩</span>':''}
+        </div>
+        <div class="rev-q-text">${q.q}</div>
+        <div class="rev-opts">${q.opts.map((opt,oi)=>`
+          <div class="rev-opt ${opt===q.ans?'is-correct':opt===userAns&&!isCorrect?'is-wrong':''}">
+            <span style="font-family:'JetBrains Mono',monospace;font-size:.66rem;font-weight:700">${'ABCD'[oi]}</span>
+            <span>${opt}</span>${opt===q.ans?' ✓':''}${opt===userAns&&!isCorrect?' ✗':''}
+          </div>`).join('')}
+        </div>
+        <div class="exp-box"><strong>EXPLANATION</strong>${q.exp}</div>
+      </div>`).join('');
+  },
+
+  // ── RESULT CARD ──
+  showResultCard(){
+    if(!this.lastResultData)return;
+    const {correct,total,pct,timeTaken,subjData}=this.lastResultData;
+    const p=this.currentProfile;
+    const color=pct>=70?'#22c55e':pct>=50?'#f0c040':'#ef4444';
+    const msg=pct===100?'🏆 PERFECT SCORE! Absolutely brilliant!':pct>=90?'🌟 Outstanding performance! You are excelling!':pct>=70?'⭐ Great work! You are on the right track!':pct>=50?'📈 Good effort! Keep pushing forward!':'💪 Don\'t give up! Every attempt makes you stronger!';
+    const mm=Math.floor(timeTaken/60),ss=timeTaken%60;
+    const earnedBadges=(p.badges||[]).slice(-3).map(bid=>{const b=BADGES.find(x=>x.id===bid);return b?`<span class="rc-badge-chip">${b.icon} ${b.name}</span>`:''}).join('');
+    const subjBars=SUBJS.filter(s=>subjData[s.id]?.total>0).map(s=>{
+      const d=subjData[s.id];
+      return`<div class="rc-subj-row">
+        <span class="rc-subj-label" style="color:${s.color}">${s.label.substring(0,4).toUpperCase()}</span>
+        <div class="rc-subj-bar-bg"><div class="rc-subj-bar-fill" style="width:${d.pct}%;background:${s.color}"></div></div>
+        <span class="rc-subj-pct" style="color:${s.color}">${d.pct}%</span>
+      </div>`;
+    }).join('');
+
+    document.getElementById('resultCardInner').innerHTML=`
+      <div class="result-card">
+        <div class="rc-shimmer"></div>
+        <div class="rc-bg1"></div><div class="rc-bg2"></div>
+        <div class="rc-header">
+          <span class="rc-logo">⚡ ExamEdge</span>
+          <span class="rc-date">${new Date().toLocaleDateString('en-GB',{day:'2-digit',month:'short',year:'numeric'})}</span>
+        </div>
+        <div class="rc-profile">
+          <div class="rc-avatar">${AVATARS[p.avatarIdx||0]}</div>
+          <div class="rc-name">${p.name}</div>
+        </div>
+        <div class="rc-score-ring">
+          <div style="position:relative;width:100px;height:100px">
+            <svg width="100" height="100" viewBox="0 0 100 100" style="transform:rotate(-90deg)">
+              <circle cx="50" cy="50" r="42" fill="none" stroke="rgba(255,255,255,.08)" stroke-width="8"/>
+              <circle cx="50" cy="50" r="42" fill="none" stroke="${color}" stroke-width="8"
+                stroke-dasharray="263.9" stroke-dashoffset="${263.9*(1-pct/100)}" stroke-linecap="round"/>
+            </svg>
+            <div style="position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center">
+              <span style="font-size:1.4rem;font-weight:800;color:${color}">${pct}%</span>
+              <span style="font-size:.6rem;color:rgba(255,255,255,.4);font-weight:600">SCORE</span>
+            </div>
+          </div>
+        </div>
+        <div class="rc-stats">
+          <div class="rc-stat"><div class="rc-stat-val" style="color:#22c55e">${correct}</div><div class="rc-stat-lab">CORRECT</div></div>
+          <div class="rc-stat"><div class="rc-stat-val" style="color:#ef4444">${total-correct-(total-Object.keys(this.session.answers).length)}</div><div class="rc-stat-lab">WRONG</div></div>
+          <div class="rc-stat"><div class="rc-stat-val">${mm}m ${ss}s</div><div class="rc-stat-lab">TIME</div></div>
+        </div>
+        <div class="rc-subj-bars">${subjBars}</div>
+        <div class="rc-msg">${msg}</div>
+        ${earnedBadges?`<div class="rc-badges">${earnedBadges}</div>`:''}
+        <div class="rc-footer">Powered by <span>ExamEdge</span> · Academic Excellence Platform<br>📞 +2348148721219</div>
+      </div>`;
+    document.getElementById('resultCardModal').classList.add('show');
+  },
+
+  // ── CALCULATOR ──
+  toggleCalc(){document.getElementById('calcFloat').classList.toggle('show');},
+  cNum(n){if(this.calcResult){this.calcExpr='';this.calcResult=false;}this.calcExpr+=n;this.updC(this.calcExpr);},
+  cOp(op){this.calcResult=false;if(this.calcExpr&&['+','-','*','/','%'].includes(this.calcExpr.slice(-1)))this.calcExpr=this.calcExpr.slice(0,-1);this.calcExpr+=op;this.updC(this.calcExpr);},
+  cDot(){if(this.calcResult){this.calcExpr='0';this.calcResult=false;}const p=this.calcExpr.split(/[+\-*/]/);if(!p[p.length-1].includes('.')){this.calcExpr+='.';this.updC(this.calcExpr);}},
+  cEq(){try{let r=Function('"use strict";return('+this.calcExpr+')')();r=Math.round(r*1e10)/1e10;this.updC(r);this.calcExpr=String(r);this.calcResult=true;}catch{this.updC('Err');this.calcExpr='';this.calcResult=false;}},
+  cClear(){this.calcExpr='';this.calcResult=false;this.updC('0');},
+  cDel(){if(this.calcResult){this.cClear();return;}this.calcExpr=this.calcExpr.slice(0,-1);this.updC(this.calcExpr||'0');},
+  updC(v){document.getElementById('calcDisp').textContent=v||'0';},
+
+  // ── PROFILE PAGE ──
+  showProfilePage(){
+    const p=this.currentProfile;
+    const avg=p.totalQ>0?Math.round((p.totalC/p.totalQ)*100):0;
+    document.getElementById('phAvatar').textContent=AVATARS[p.avatarIdx||0];
+    document.getElementById('phName').textContent=p.name;
+    document.getElementById('phJoin').textContent='Joined '+new Date(p.joinDate).toLocaleDateString('en-GB',{day:'2-digit',month:'short',year:'numeric'});
+    document.getElementById('phSessions').textContent=p.sessions||0;
+    document.getElementById('phAvg').textContent=avg+'%';
+    document.getElementById('phBest').textContent=(p.bestPct||0)+'%';
+    document.getElementById('newName').value='';
+    ['pp0','pp1','pp2','pp3','pn0','pn1','pn2','pn3'].forEach(id=>{const el=document.getElementById(id);if(el)el.value='';});
+    document.getElementById('profMsg').style.display='none';
+    document.getElementById('profAvatarGrid').innerHTML=AVATARS.map((a,i)=>`<button class="av-pick ${i===(p.avatarIdx||0)?'active':''}" onclick="EE.pickProfAvatar(${i})">${a}</button>`).join('');
+    this.show('profilePage');
+  },
+
+  pickProfAvatar(i){
+    document.querySelectorAll('.av-pick').forEach((b,j)=>b.classList.toggle('active',j===i));
+    document.getElementById('phAvatar').textContent=AVATARS[i];
+    this.currentProfile.avatarIdx=i;this.saveCurrentProfile();
+  },
+
+  saveName(){
+    const n=document.getElementById('newName').value.trim();
+    if(!n||n.length<2){this.showMsg('profMsg','Name must be at least 2 characters.','error',3000);return;}
+    this.currentProfile.name=n;document.getElementById('phName').textContent=n;
+    this.saveCurrentProfile();this.showMsg('profMsg','Name updated! ✅','success',3000);
+  },
+
+  changePin(){
+    const currPin=['pp0','pp1','pp2','pp3'].map(id=>document.getElementById(id).value).join('');
+    const newPin=['pn0','pn1','pn2','pn3'].map(id=>document.getElementById(id).value).join('');
+    if(currPin.length<4||newPin.length<4){this.showMsg('profMsg','Fill all PIN fields.','error',3000);return;}
+    if(currPin!==this.currentProfile.pin){this.showMsg('profMsg','Current PIN is incorrect.','error',3000);return;}
+    if(!/^\d{4}$/.test(newPin)){this.showMsg('profMsg','PIN must be 4 digits.','error',3000);return;}
+    this.currentProfile.pin=newPin;this.saveCurrentProfile();
+    this.showMsg('profMsg','PIN updated! ✅','success',3000);
+    ['pp0','pp1','pp2','pp3','pn0','pn1','pn2','pn3'].forEach(id=>{const el=document.getElementById(id);if(el)el.value='';});
+  },
+
+  deleteProfile(){
+    if(!confirm('Delete this profile permanently? All your data including history and badges will be lost.'))return;
+    const profiles=this.getProfiles();
+    profiles.splice(this.selectedProfileIdx,1);
+    this.saveProfiles(profiles);
+    this.goToProfilesScreen();
+  },
+
+  // ── SHARE ──
+  showShare(){document.getElementById('shareModal').classList.add('show');},
+
+  copyCode(){
+    const html=document.documentElement.outerHTML;
+    if(navigator.clipboard&&navigator.clipboard.writeText){
+      navigator.clipboard.writeText(html).then(()=>{
+        this.showMsg('copyMsg','✅ Code copied! Now paste it into GitHub.','success',4000);
+        document.getElementById('copyCodeBtn').textContent='✅ Copied!';
+        setTimeout(()=>document.getElementById('copyCodeBtn').textContent='📋 Copy Full Code',3000);
+      }).catch(()=>this.fallbackCopy(html));
+    } else {
+      this.fallbackCopy(html);
+    }
+  },
+
+  fallbackCopy(text){
+    const ta=document.createElement('textarea');
+    ta.value=text;ta.style.position='fixed';ta.style.opacity='0';
+    document.body.appendChild(ta);ta.select();
+    try{
+      document.execCommand('copy');
+      this.showMsg('copyMsg','✅ Code copied! Now paste it into GitHub.','success',4000);
+      document.getElementById('copyCodeBtn').textContent='✅ Copied!';
+      setTimeout(()=>document.getElementById('copyCodeBtn').textContent='📋 Copy Full Code',3000);
+    }catch(e){
+      this.showMsg('copyMsg','⚠️ Copy failed. Try long-pressing the button or use a PC.','error',4000);
+    }
+    document.body.removeChild(ta);
+  },
+};
+
+// OUTSIDE CLICK
+document.addEventListener('click',e=>{
+  const wrap=document.getElementById('navDDWrap');
+  if(wrap&&!wrap.contains(e.target))EE.closeDD();
+  const pp=document.getElementById('palettePanel');
+  if(pp&&pp.classList.contains('show')&&!pp.contains(e.target)&&!e.target.closest('[onclick*="togglePalette"]'))pp.classList.remove('show');
+});
+
+// INIT
+window.addEventListener('DOMContentLoaded',()=>{
+  const profiles=EE.getProfiles();
+  if(profiles.length===0)EE.show('splash');
+  else EE.goToProfilesScreen();
+});
+</script>
+
+</body></html>
